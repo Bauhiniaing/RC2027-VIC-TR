@@ -16,7 +16,7 @@
  *
  * 【控制接口】 只传 ID, 型号和参数由登记表决定(型号只在表里写一次)。
  *     DM_Motor_SetSpeed(1, 1.0f);    1 号以 1 rad/s 转
- *     DM_Motor_SetAngle(2, 90.0f);   2 号转到 90 度并锁住
+ *     DM_Motor_SetAngle(2, 90.0f, 2.0f); 2 号以 2 rad/s 转到 90 度并锁住 (速度给 0 = 用参数表 pos_spd)
  *     DM_Motor_Hold(1);              1 号锁在当前位置
  *   传了没登记的 ID: 这次调用无效, DM_Motor_UnknownIdCnt++ (用来查 ID 写错)。
  *
@@ -129,7 +129,7 @@ void    DM_Motor_Task(void);                                    /* 主循环每�
 void    DM_Motor_ParseFeedback(uint16_t std_id, uint8_t *data); /* FDCAN3 RX FIFO0 回调里调用(见 bsp_can_dm.c); std_id 未使用 */
 
 /* ======================== 按 ID 控制 (type 必须和登记的一致) ======================== */
-void    DM_Motor_SetAngle(uint8_t id, float deg);    /* 角度模式: 转到 deg 度并锁住 */
+void    DM_Motor_SetAngle(uint8_t id, float deg, float rad_s); /* 角度模式: 以 rad_s(输出轴, 0=默认 pos_spd) 转到 deg 度并锁住 */
 void    DM_Motor_SetSpeed(uint8_t id, float rad_s);  /* 速度模式: 以 rad_s 转, 0 = 减速停 */
 void    DM_Motor_Hold(uint8_t id);                   /* 切角度模式, 锁在当前位置 */
 

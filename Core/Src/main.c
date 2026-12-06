@@ -138,17 +138,12 @@ int main(void) {
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1) {
-
+motor_ctrl_set_speed(MOTOR_M3508_1, 60.0f); 
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    // DM_Motor_SetSpeed(1, 5.0f);   /* 1 号电机 5 rad/s */
-    DM_Motor_SetSpeed(1, 3.0f);     /* 1 号电机转到 90 度; 型号/参数按 DM_Motor_AllInit() 登记表 */
-    DM_Motor_SetSpeed(2, 5.0f); 
-    DM_Motor_SetSpeed(3, 1.0f);   
     app_loop();
     DM_Motor_Task();
-    // motor_ctrl_set_pos(MOTOR_M2006_1, 90.0f, 30.0f);
   }
   /* USER CODE END 3 */
 }

@@ -60,7 +60,8 @@ typedef struct
 {
     DM_Motor_t m;     /* 对外可读的状态(反馈 + 状态机 + 模式) */
     float target_angle;   /* 角度模式目标 (度) */
-    float angle_cmd;      /* 斜坡后实际下发的角度 (度), 以 pos_spd 追 target_angle */
+    float angle_cmd;      /* 斜坡后实际下发的角度 (度), 以 angle_spd 追 target_angle */
+    float angle_spd;      /* 本次转向目标角的速度 (rad/s), SetAngle 传入; 0 = 用参数表 pos_spd */
     float target_speed;   /* 速度模式目标 (rad/s) */
     const DM_MotorParam_t *par; /* 该型号的参数表 */
     float p_max;          /* MIT 位置量程 ±p_max (rad), 默认取参数表, 读到寄存器后覆盖 */
@@ -225,7 +226,7 @@ void DM_Motor_AllInit(void)
         {1, DM_J4340},
         {2, DM_J4310},
         {3, DM_J4310},
-        {4, DM_J4310},
+        {4, DM_J4340},
     };
     DM_Motor_Init(dm_cfg, (uint8_t)(sizeof(dm_cfg) / sizeof(dm_cfg[0])));
 }
@@ -579,13 +580,15 @@ static void DM_Motor_SpeedStep(DM_Motor_Ctx_t *c)
     DM_Motor_SetMIT(c->m.id, 0.0f, c->speed_ramp, 0.0f, par->spd_kd, c->speed_integral);
 }
 
-/* 角度模式一个控制周期: 下发角度以 pos_spd 斜坡追目标角。
+/* 角度模式一个控制周期: 下发角度以 angle_spd(没给就用 pos_spd) 斜坡追目标角。
    直接发目标角的话, 90 度误差 * kp 一下子就是满力矩, 会猛地甩过去;
    走斜坡后误差一直很小, 力矩只用来跟随, 动作柔和, 到位后锁住的刚度不变。 */
 static void DM_Motor_PosStep(DM_Motor_Ctx_t *c)
 {
     const float dt = DM_CONTROL_PERIOD * 0.001f;
-    const float max_step_deg = c->par->pos_spd * dt / DM_DEG_TO_RAD;
+    float spd = (c->angle_spd > 0.0f) ? c->angle_spd : c->par->pos_spd;
+    spd = DM_Motor_Clamp(spd, 0.0f, c->v_max); /* 不超过 MIT 速度量程 */
+    const float max_step_deg = spd * dt / DM_DEG_TO_RAD;
     float step = DM_Motor_Clamp(c->target_angle - c->angle_cmd, -max_step_deg, max_step_deg);
 
     c->angle_cmd += step;
@@ -723,7 +726,7 @@ DM_Motor_CtrlMode_t DM_Motor_GetCtrlMode(uint8_t id)
 }
 
 /* 角度模式: 转到 deg 度(相对该电机上电零点)并锁住; 参数按登记表里的型号 */
-void DM_Motor_SetAngle(uint8_t id, float deg)
+void DM_Motor_SetAngle(uint8_t id, float deg, float rad_s)
 {
     DM_Motor_Ctx_t *c = DM_Motor_FindCtrl(id);
 
@@ -732,6 +735,8 @@ void DM_Motor_SetAngle(uint8_t id, float deg)
         return;
     }
     DM_Motor_SetCtrlMode(id, DM_Motor_MODE_MIT);
+    /* 速度随时可改, 转动途中改也会立刻按新速度走; 负数取绝对值, 0 = 用参数表 pos_spd */
+    c->angle_spd = fabsf(rad_s);
     if (c->target_angle != deg)
     {
         c->target_angle = deg;
