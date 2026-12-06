@@ -16,6 +16,7 @@
 #include "vofa.h"
 #include "bsp_crsf.h"
 #include "bsp_imu.h"
+#include "DM_Motor.h"
 #include <stdio.h>
 
 #define PRINT_PERIOD_MS 500  /* 打印 2Hz */
@@ -72,6 +73,29 @@ __attribute__((unused)) static void print_motors(void)
                dji_motor_is_active(i) ? "Y" : "-",
                k_mode[motor_ctrl_mode(i)],
                m->ecd, m->speed_rpm, m->current, m->temperature, m->out_angle_deg, m->out_speed_rpm);
+    }
+
+    /* 达妙电机(FDCAN3): 查"不转"时看这里
+     *   pwr : PROBE=一直没收到反馈  CLR/ZERO/EN=卡在上电流程  RUN=已使能在发控制帧
+     *   st  : 反馈状态码 1=使能 0=失能 8=过压 9=欠压 A=过流 B=MOS过温 C=线圈过温 D=通信丢失 E=过载
+     *   rx  : 距离上次收到反馈多少 ms (never = 从没收到过)
+     *   mode/pmax/vmax/tmax : 从电机读回的寄存器, mode 应为 1(MIT); 0xFF/0 = 没读到 */
+    static const char *const k_pwr[] = { "PROBE", "CLR", "ZERO", "EN", "RUN" };
+    printf("DM tx_drop=%lu unknown_id=%lu\r\n",
+           (unsigned long)DM_Motor_TxDropCnt, (unsigned long)DM_Motor_UnknownIdCnt);
+    printf("id type  pwr   st  rx(ms) mode  pmax  vmax  tmax   deg     rad/s  Nm\r\n");
+    for (uint8_t id = DM_Motor_ID_MIN; id <= DM_Motor_ID_MAX; id++) {
+        const DM_Motor_t *d = DM_Motor_GetMotor(id);
+        if (d == NULL) continue;
+        char rx[12];
+        if (d->rx_tick == 0) snprintf(rx, sizeof(rx), "never");
+        else snprintf(rx, sizeof(rx), "%lu", (unsigned long)(now - d->rx_tick));
+        printf("%2u %-5s %-5s %X  %6s 0x%02lX %5.1f %5.1f %5.1f %7.1f %6.2f %5.2f\r\n",
+               d->id, d->type == DM_J4310 ? "4310" : "4340",
+               d->power_state <= DM_Motor_PWR_RUN ? k_pwr[d->power_state] : "?",
+               d->state, rx, (unsigned long)d->ctrl_mode_read,
+               d->pmax_read, d->vmax_read, d->tmax_read,
+               d->position * 57.2957795f, d->speed, d->torque);
     }
 }
 

@@ -22,7 +22,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "J4340.h"
+#include "DM_Motor.h"
+#include "bsp_can_dm.h"
 #include "app_main.h"
 #include "motor_cfg.h"
 #include "motor_ctrl.h"
@@ -130,8 +131,8 @@ int main(void) {
   MX_USART10_UART_Init();
   /* USER CODE BEGIN 2 */
   app_init();
-  FDCAN1_Filter_Init();
-  DM4340_Init();
+  FDCAN3_Filter_Init();   /* 达妙接收回调挂到 FDCAN3, 必须在 app_init()(bsp_fdcan_init) 之后 */
+  DM_Motor_AllInit();     /* 按 DM_Motor.c 里的 {ID, 型号} 表登记电机 */
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -141,8 +142,12 @@ int main(void) {
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    // DM_Motor_SetSpeed(1, 5.0f);   /* 1 号电机 5 rad/s */
+    DM_Motor_SetSpeed(1, 3.0f);     /* 1 号电机转到 90 度; 型号/参数按 DM_Motor_AllInit() 登记表 */
+    DM_Motor_SetSpeed(2, 5.0f); 
+    DM_Motor_SetSpeed(3, 1.0f);   
     app_loop();
-    DM4340_Task();
+    DM_Motor_Task();
     // motor_ctrl_set_pos(MOTOR_M2006_1, 90.0f, 30.0f);
   }
   /* USER CODE END 3 */

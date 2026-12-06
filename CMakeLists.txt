@@ -59,7 +59,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/imu/imu_uart.c
     User/imu/hipnuc_decoder.c
     User/imu/hipnuc_data.c
-    User/dm_motor/J4340.c
+    User/dm_motor/DM_Motor.c
     User/dm_motor/bsp_can_dm.c
 )
 
