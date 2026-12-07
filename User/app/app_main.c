@@ -51,7 +51,7 @@ static void test_start(void)
 /* ---------------- 遥控器测试：左摇杆前后 → U10(VESC)，右摇杆前后 → 3508 ID1 ----------------
  * 推得越多转得越快，回中停；遥控器失控时摇杆返回 0，两个电机都停。
  * ⚠ 先把电机架空，最大速度先设小，确认方向和响应正常再加。 */
-#define RC_TEST_ENABLE      1
+#define RC_TEST_ENABLE      0
 #define RC_TEST_PERIOD_MS   10       /* 100Hz 更新目标值 */
 #define RC_U10_MAX_ERPM     10000.0f /* 左摇杆推满时 U10 的电转速 ERPM（VESC 斜坡 10000 ERPM/s） */
 #define RC_3508_MAX_RPM     200.0f   /* 右摇杆推满时 3508 输出轴转速 rpm */
@@ -60,7 +60,7 @@ static void rc_test(void)
 {
     rc_sticks_t sk = crsf_get_sticks();  /* 前推为正，-1 ~ +1，失控全 0 */
 
-    vesc_set_erpm(sk.ly * RC_U10_MAX_ERPM);
+    vesc_set_erpm_all(sk.ly * RC_U10_MAX_ERPM);
 
     if (crsf_is_connected()) {
         motor_ctrl_set_speed(MOTOR_M3508_1, sk.ry * RC_3508_MAX_RPM);
