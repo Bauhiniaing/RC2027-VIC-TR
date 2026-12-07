@@ -137,7 +137,7 @@ int main(void) {
   app_init();
   FDCAN3_Filter_Init();   /* 达妙接收回调挂到 FDCAN3, 必须在 app_init()(bsp_fdcan_init) 之后 */
   DM_Motor_AllInit();     /* 按 DM_Motor.c 里的 {ID, 型号} 表登记电机 */
-  vesc_set_erpm(VESC_TEST_ERPM);  /* VESC 慢速测试：目标值由 1ms 中断按 200Hz 发出 */
+  // vesc_set_erpm(VESC_TEST_ERPM);  /* VESC 慢速测试；现在由 app_main.c 的 rc_test() 用左摇杆控制 */
   /* USER CODE END 2 */
 
   /* Infinite loop */

@@ -48,6 +48,27 @@ static void test_start(void)
      */
 }
 
+/* ---------------- 遥控器测试：左摇杆前后 → U10(VESC)，右摇杆前后 → 3508 ID1 ----------------
+ * 推得越多转得越快，回中停；遥控器失控时摇杆返回 0，两个电机都停。
+ * ⚠ 先把电机架空，最大速度先设小，确认方向和响应正常再加。 */
+#define RC_TEST_ENABLE      1
+#define RC_TEST_PERIOD_MS   10       /* 100Hz 更新目标值 */
+#define RC_U10_MAX_ERPM     10000.0f /* 左摇杆推满时 U10 的电转速 ERPM（VESC 斜坡 10000 ERPM/s） */
+#define RC_3508_MAX_RPM     200.0f   /* 右摇杆推满时 3508 输出轴转速 rpm */
+
+static void rc_test(void)
+{
+    rc_sticks_t sk = crsf_get_sticks();  /* 前推为正，-1 ~ +1，失控全 0 */
+
+    vesc_set_erpm(sk.ly * RC_U10_MAX_ERPM);
+
+    if (crsf_is_connected()) {
+        motor_ctrl_set_speed(MOTOR_M3508_1, sk.ry * RC_3508_MAX_RPM);
+    } else if (motor_ctrl_mode(MOTOR_M3508_1) != MOTOR_MODE_OFF) {
+        motor_ctrl_off(MOTOR_M3508_1);   /* 失控：直接关输出，不靠速度环刹 */
+    }
+}
+
 __attribute__((unused)) static void print_motors(void)
 {
     uint32_t now = HAL_GetTick();
@@ -206,9 +227,17 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 
 void app_loop(void)
 {
-    static uint32_t last_print, last_lcd, last_tlm;
+    static uint32_t last_print, last_lcd, last_tlm, last_rc;
     uint32_t now = HAL_GetTick();
     imu_poll();       /* 串口字节交给解码器，越勤越好 */
+#if RC_TEST_ENABLE
+    if (now - last_rc >= RC_TEST_PERIOD_MS) {
+        last_rc = now;
+        rc_test();
+    }
+#else
+    (void)last_rc;
+#endif
     if (now - last_tlm >= TLM_PERIOD_MS) {
         last_tlm = now;
         /* 回传给遥控器，先发个模式字符串验证回传链路；有电压采样后可以加 crsf_send_battery() */
