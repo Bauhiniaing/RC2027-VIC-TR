@@ -23,15 +23,7 @@ static const motor_pid_param_t k_default[DJI_TYPE_NUM] = {
     },
 };
 
-/* 减速比（和 dji_motor.c 保持一致） */
-static float gear_of(dji_type_t t)
-{
-    switch (t) {
-    case DJI_M3508: return 3591.0f / 187.0f;
-    case DJI_M2006: return 36.0f;
-    default:        return 1.0f;
-    }
-}
+/* 减速比统一由 dji_motor_gear() 给出（配置表可以按电机单独设置） */
 
 #define MAX_MOTORS 24
 
@@ -92,7 +84,7 @@ void motor_ctrl_set_open(int idx, int16_t out)
 void motor_ctrl_set_speed(int idx, float shaft_rpm)
 {
     if (!valid(idx)) return;
-    float g = gear_of(dji_motor_cfg(idx)->type);
+    float g = dji_motor_gear(idx);
     __disable_irq();
     s_ctrl[idx].set_rotor_rps = shaft_rpm * g / 60.0f;  /* 输出轴 rpm -> 转子 rps */
     switch_mode(&s_ctrl[idx], MOTOR_MODE_SPEED);
@@ -102,7 +94,7 @@ void motor_ctrl_set_speed(int idx, float shaft_rpm)
 void motor_ctrl_set_pos(int idx, float shaft_deg, float max_shaft_rpm)
 {
     if (!valid(idx)) return;
-    float g = gear_of(dji_motor_cfg(idx)->type);
+    float g = dji_motor_gear(idx);
     __disable_irq();
     s_ctrl[idx].set_rotor_deg   = shaft_deg * g;        /* 输出轴 ° -> 转子 ° */
     s_ctrl[idx].limit_rotor_rps = (max_shaft_rpm > 0.0f) ? max_shaft_rpm * g / 60.0f : 0.0f;
@@ -132,7 +124,7 @@ void motor_ctrl_set_gains(int idx, int pos_loop, float kp, float ki, float kd)
 
 float motor_ctrl_gear(int idx)
 {
-    return valid(idx) ? gear_of(dji_motor_cfg(idx)->type) : 1.0f;
+    return valid(idx) ? dji_motor_gear(idx) : 1.0f;
 }
 
 motor_mode_t motor_ctrl_mode(int idx)

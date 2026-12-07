@@ -32,6 +32,7 @@ typedef struct {
     FDCAN_HandleTypeDef *hcan;   /**< &hfdcan1 / &hfdcan2 / &hfdcan3 */
     dji_type_t           type;
     uint8_t              esc_id; /**< 电调上设置的 ID：3508/2006 为 1~8，6020 为 1~7 */
+    float                gear;   /**< 转子:输出轴 减速比，不填(0) = 型号默认（3508 原装 19.2，2006 36，6020 1） */
 } dji_motor_cfg_t;
 
 /** 电机反馈（对应 F4 的 Motor_Msg） */
@@ -101,6 +102,9 @@ void dji_motor_send_all(void);
 
 /** 把当前位置设为零点（F4: get_moto_offset） */
 void dji_motor_reset_angle(int idx);
+
+/** 这个电机的减速比（配置表里填了用表里的，否则用型号默认） */
+float dji_motor_gear(int idx);
 
 /** 型号的输出上限 */
 int16_t dji_motor_output_limit(dji_type_t type);

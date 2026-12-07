@@ -18,6 +18,8 @@
 #include "bsp_imu.h"
 #include "DM_Motor.h"
 #include "vesc.h"
+#include "bsp_photo.h"
+#include "steer_home.h"
 #include <stdio.h>
 
 #define PRINT_PERIOD_MS 500  /* 打印 2Hz */
@@ -48,25 +50,19 @@ static void test_start(void)
      */
 }
 
-/* ---------------- 遥控器测试：左摇杆前后 → U10(VESC)，右摇杆前后 → 3508 ID1 ----------------
- * 推得越多转得越快，回中停；遥控器失控时摇杆返回 0，两个电机都停。
+/* ---------------- 遥控器测试：左摇杆前后 → U10(VESC) ----------------
+ * 推得越多转得越快，回中停；遥控器失控时摇杆返回 0，电机停。
+ * 3508 ID1 现在是舵向电机，由 steer_home.c 上电回正，摇杆不再控制它。
  * ⚠ 先把电机架空，最大速度先设小，确认方向和响应正常再加。 */
 #define RC_TEST_ENABLE      1
 #define RC_TEST_PERIOD_MS   10       /* 100Hz 更新目标值 */
 #define RC_U10_MAX_ERPM     10000.0f /* 左摇杆推满时 U10 的电转速 ERPM（VESC 斜坡 10000 ERPM/s） */
-#define RC_3508_MAX_RPM     200.0f   /* 右摇杆推满时 3508 输出轴转速 rpm */
 
 static void rc_test(void)
 {
     rc_sticks_t sk = crsf_get_sticks();  /* 前推为正，-1 ~ +1，失控全 0 */
 
     vesc_set_erpm(sk.ly * RC_U10_MAX_ERPM);
-
-    if (crsf_is_connected()) {
-        motor_ctrl_set_speed(MOTOR_M3508_1, sk.ry * RC_3508_MAX_RPM);
-    } else if (motor_ctrl_mode(MOTOR_M3508_1) != MOTOR_MODE_OFF) {
-        motor_ctrl_off(MOTOR_M3508_1);   /* 失控：直接关输出，不靠速度环刹 */
-    }
 }
 
 __attribute__((unused)) static void print_motors(void)
@@ -156,6 +152,20 @@ static void lcd_draw_status(void)
     }
     LCD_Printf(4, 140, WHITE, BLACK, 16, "%4u %4u %4u %4u",
                crsf_get_us(0), crsf_get_us(1), crsf_get_us(2), crsf_get_us(3));
+    /* 舵向回正状态（通道行右边空白处）：WAIT/LEAVE/SEEK/RET/DONE，失败显示 FAIL+代码 */
+    if (steer_home_state() == HOME_FAIL)
+        LCD_Printf(164, 140, RED, BLACK, 16, "HM FAIL%u   ", steer_home_fail_code());
+    else if (steer_home_state() == HOME_DONE && steer_test_get()->runs > 0 && !steer_test_get()->busy) {
+        /* 360° 测试结果：P = 光电两次触发间的误差，S = 停止误差，单位 °；P-- = 这圈光电没触发 */
+        const steer_test_t *t = steer_test_get();
+        if (t->hit)
+            LCD_Printf(164, 140, CYAN, BLACK, 16, "P%+5.2f S%+5.2f", t->err_photo, t->err_stop);
+        else
+            LCD_Printf(164, 140, RED, BLACK, 16, "P --   S%+5.2f", t->err_stop);
+    } else if (steer_home_state() == HOME_DONE)
+        LCD_Printf(164, 140, GREEN, BLACK, 16, "HM %+6.1f     ", steer_get_angle());
+    else
+        LCD_Printf(164, 140, YELLOW, BLACK, 16, "HM %-5s    ", steer_home_state_name());
     /* 换算后的摇杆：前推、右推都应该是正数，用来核对方向 */
     rc_sticks_t sk = crsf_get_sticks();
     LCD_Printf(4, 160, CYAN, BLACK, 16, "L%+5.2f %+5.2f R%+5.2f %+5.2f ", sk.lx, sk.ly, sk.rx, sk.ry);
@@ -177,11 +187,22 @@ static void lcd_draw_status(void)
         LCD_Printf(4, 210, RED, BLACK, 16, "b%-8lu crc%-6lu err%-5lu ",
                    (unsigned long)is->bytes, (unsigned long)is->crc_err, (unsigned long)is->uart_err);
     }
+
+    /* 光电对比（挡住时变黄）：
+     *   E13 中断：第 2 个数=当前是否挡住  hit=有效触发次数  edge=中断总次数（比 hit 多 = 有抖动）
+     *   E9  轮询：第 2 个数=消抖后状态    hit=遮挡次数 */
+    /* 屏幕是 280x240 横屏，下面没地方了，放在第一行和 motor 行的右边空白处；次数只显示后 3 位 */
+    const photo_t *pe = photo_exti(), *pp = photo_poll();
+    LCD_Printf(104, 4, pe->state ? YELLOW : WHITE, BLACK, 16, "E13 %d h%-3lu e%-3lu",
+               pe->state, (unsigned long)(pe->hits % 1000), (unsigned long)(pe->edges % 1000));
+    LCD_Printf(148, 94, pp->state ? YELLOW : WHITE, BLACK, 16, "E9  %d h%-3lu",
+               pp->state, (unsigned long)(pp->hits % 1000));
 }
 
 void app_init(void)
 {
     crsf_init();      /* ELRS 接收机：UART7 PE7/PE8 */
+    photo_init();     /* 光电 PE13 / PE9 */
     imu_init();       /* HiPNUC 陀螺仪：USART10，见 User/imu/imu_uart.h */
     bsp_fdcan_init();
     int err = dji_motor_init();
@@ -200,6 +221,7 @@ void app_init(void)
 
     vofa_init(VOFA_MOTOR);
     test_start();
+    steer_home_start();   /* 3508 ID1 上电回正（光电见 STEER_HOME_USE_EXTI），见 steer_home.h */
     s_ready = 1;
 
     if (HAL_TIM_Base_Start_IT(&htim6) != HAL_OK) {
@@ -212,6 +234,7 @@ void app_init(void)
 void app_1ms_tick(void)
 {
     if (!s_ready) return;
+    photo_tick_1ms();
     motor_ctrl_update();
     vesc_update();
     vofa_sample_isr();
@@ -230,6 +253,19 @@ void app_loop(void)
     static uint32_t last_print, last_lcd, last_tlm, last_rc;
     uint32_t now = HAL_GetTick();
     imu_poll();       /* 串口字节交给解码器，越勤越好 */
+    steer_home_poll();
+    /* 360° 精度测试：回正完成后停 1 秒，自动转一圈（只转一次，重新上电再测） */
+    {
+        static uint32_t done_tick;
+        static uint8_t  tested;
+        if (!tested && steer_home_state() == HOME_DONE) {
+            if (done_tick == 0) done_tick = now;
+            else if (now - done_tick >= 1000) {
+                steer_test_360();
+                tested = 1;
+            }
+        }
+    }
 #if RC_TEST_ENABLE
     if (now - last_rc >= RC_TEST_PERIOD_MS) {
         last_rc = now;

@@ -68,12 +68,19 @@ static bus_ctx_t *bus_of(FDCAN_HandleTypeDef *h)
     return n ? &s_bus[n - 1] : NULL;
 }
 
+float dji_motor_gear(int idx)
+{
+    if (idx < 0 || idx >= g_dji_motor_num) return 1.0f;
+    const dji_motor_cfg_t *c = &g_dji_motor_cfg[idx];
+    return (c->gear > 0.0f) ? c->gear : k_type[c->type].gear_ratio;
+}
+
 /* ---------------- 接收解析（对应 F4 的 Get_msg） ---------------- */
 
 static void parse_feedback(int idx, const uint8_t *d)
 {
     dji_motor_t *m = &s_motor[idx];
-    float gear = k_type[g_dji_motor_cfg[idx].type].gear_ratio;
+    float gear = dji_motor_gear(idx);
 
     m->ecd         = (uint16_t)(d[0] << 8 | d[1]);
     m->speed_rpm   = (int16_t)(d[2] << 8 | d[3]);
