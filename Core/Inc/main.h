@@ -57,6 +57,11 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
+#define PHOTO_POLL_Pin GPIO_PIN_9
+#define PHOTO_POLL_GPIO_Port GPIOE
+#define PHOTO_EXTI_Pin GPIO_PIN_13
+#define PHOTO_EXTI_GPIO_Port GPIOE
+#define PHOTO_EXTI_EXTI_IRQn EXTI15_10_IRQn
 #define LCD_CS_Pin GPIO_PIN_15
 #define LCD_CS_GPIO_Port GPIOE
 #define LCD_BLK_Pin GPIO_PIN_10

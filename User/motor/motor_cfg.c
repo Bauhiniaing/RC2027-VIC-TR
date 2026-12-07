@@ -18,11 +18,11 @@
 #include "motor_cfg.h"
 
 const dji_motor_cfg_t g_dji_motor_cfg[] = {
-    /* 下标               名字        总线       型号       电调ID */
-    [MOTOR_M3508_1] = { "m3508_1", &hfdcan1, DJI_M3508, 1 },
-    [MOTOR_M3508_2] = { "m3508_2", &hfdcan1, DJI_M3508, 2 },
-    [MOTOR_M3508_3] = { "m3508_3", &hfdcan1, DJI_M3508, 3 },
-    [MOTOR_M3508_4] = { "m3508_4", &hfdcan1, DJI_M3508, 4 },
+    /* 下标               名字        总线       型号       电调ID  减速比(不填=型号默认) */
+    [MOTOR_M3508_1] = { "m3508_1", &hfdcan1, DJI_M3508, 1, 12.0f },  /* 舵向电机，12:1 */
+    [MOTOR_M3508_2] = { "m3508_2", &hfdcan1, DJI_M3508, 2, 12.0f },  /* 舵向电机，12:1 */
+    [MOTOR_M3508_3] = { "m3508_3", &hfdcan1, DJI_M3508, 3, 12.0f },  /* 舵向电机，12:1 */
+    [MOTOR_M3508_4] = { "m3508_4", &hfdcan1, DJI_M3508, 4, 12.0f },  /* 舵向电机，12:1 */
     [MOTOR_M3508_5] = { "m3508_5", &hfdcan1, DJI_M3508, 5 },
     [MOTOR_M3508_6] = { "m3508_6", &hfdcan1, DJI_M3508, 6 },
     [MOTOR_M3508_7] = { "m3508_7", &hfdcan1, DJI_M3508, 7 },
