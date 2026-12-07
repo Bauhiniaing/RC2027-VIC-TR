@@ -61,18 +61,18 @@ float crsf_get_axis(int ch);
 int crsf_get_switch(int ch);
 
 /* ---- 摇杆（已按实测方向统一：往前推 = 正，往右推 = 正，范围 -1~+1） ----
- * 实测（2026-11-21，遥控器当前 output_map）：
- *   左摇杆 前推 → CH4(下标3) 增大    左摇杆 左推 → CH3(下标2) 增大
- *   右摇杆 前推 → CH1(下标0) 减小    右摇杆 右推 → CH2(下标1) 减小
+ * 实测（2026-12-07，遥控器当前 output_map）：
+ *   右摇杆 前推 → CH3(下标2) 增大    右摇杆 右推 → CH4(下标3) 增大
+ *   左摇杆 前推 → CH1(下标0) 减小    左摇杆 左推 → CH2(下标1) 增大
  * 遥控器那边改了通道映射或反向，只改下面这几个宏。 */
-#define RC_LY_CH    3
-#define RC_LY_SIGN  (+1)
-#define RC_LX_CH    2
+#define RC_LY_CH    0
+#define RC_LY_SIGN  (-1)
+#define RC_LX_CH    1
 #define RC_LX_SIGN  (-1)
-#define RC_RY_CH    0
-#define RC_RY_SIGN  (-1)
-#define RC_RX_CH    1
-#define RC_RX_SIGN  (-1)
+#define RC_RY_CH    2
+#define RC_RY_SIGN  (+1)
+#define RC_RX_CH    3
+#define RC_RX_SIGN  (+1)
 
 typedef struct {
     float lx, ly;   /* 左摇杆：右 +，前 + */
