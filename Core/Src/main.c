@@ -27,7 +27,11 @@
 #include "app_main.h"
 #include "motor_cfg.h"
 #include "motor_ctrl.h"
+#include "vesc.h"
 /* USER CODE END Includes */
+
+/* VESC 测试转速（ERPM）：42 对极，5000 ERPM ≈ 119 机械 rpm */
+#define VESC_TEST_ERPM  5000.0f
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
@@ -133,12 +137,12 @@ int main(void) {
   app_init();
   FDCAN3_Filter_Init();   /* 达妙接收回调挂到 FDCAN3, 必须在 app_init()(bsp_fdcan_init) 之后 */
   DM_Motor_AllInit();     /* 按 DM_Motor.c 里的 {ID, 型号} 表登记电机 */
+  vesc_set_erpm(VESC_TEST_ERPM);  /* VESC 慢速测试：目标值由 1ms 中断按 200Hz 发出 */
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1) {
-motor_ctrl_set_speed(MOTOR_M3508_1, 60.0f); 
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */

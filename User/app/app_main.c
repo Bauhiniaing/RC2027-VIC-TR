@@ -17,6 +17,7 @@
 #include "bsp_crsf.h"
 #include "bsp_imu.h"
 #include "DM_Motor.h"
+#include "vesc.h"
 #include <stdio.h>
 
 #define PRINT_PERIOD_MS 500  /* 打印 2Hz */
@@ -191,6 +192,7 @@ void app_1ms_tick(void)
 {
     if (!s_ready) return;
     motor_ctrl_update();
+    vesc_update();
     vofa_sample_isr();
 }
 

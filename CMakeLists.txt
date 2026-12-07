@@ -50,6 +50,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/bsp/bsp_crsf.c
     User/motor/dji_motor.c
     User/motor/motor_cfg.c
+    User/motor/vesc.c
     User/app/app_main.c
     User/app/vofa.c
     User/control/pid.c
