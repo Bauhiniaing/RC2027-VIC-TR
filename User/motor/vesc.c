@@ -168,6 +168,10 @@ bool vesc_get_erpm(uint8_t idx, float *erpm) {
   return true;
 }
 
+float vesc_get_out_erpm(uint8_t idx) {
+  return (idx < VESC_NUM) ? s_out_erpm[idx] : 0.0f;
+}
+
 void comm_can_set_duty(uint8_t controller_id, float duty) {
   int32_t send_index = 0;
   uint8_t buffer[4] = {0};

@@ -85,6 +85,8 @@ void vesc_update(void);
 void vesc_init(void);
 /* 读某台 VESC 最近一次的 ERPM 反馈；从没收到或超时（100 ms）返回 false */
 bool vesc_get_erpm(uint8_t idx, float *erpm);
+/* 斜坡后实际发给某台 VESC 的 ERPM（调试显示用） */
+float vesc_get_out_erpm(uint8_t idx);
 
 /* VESC CAN 控制发送接口（输入超出范围会被限幅，NaN 按 0 处理） */
 void comm_can_set_duty(uint8_t controller_id, float duty);

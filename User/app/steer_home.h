@@ -17,7 +17,10 @@
 #define STEER_MOTOR          MOTOR_M3508_1
 #define STEER_HOME_USE_EXTI  1        /* 1 = 用 PE13 外部中断；0 = 用 PE9 轮询 */
 #define STEER_HOME_DIR       (+1)     /* 找零方向，反了改 -1 */
-#define STEER_HOME_RPM       50.0f    /* 找零速度，输出轴 rpm（20rpm = 120°/s） */
+#define STEER_HOME_RPM       20.0f    /* 找零速度，输出轴 rpm（20rpm = 120°/s）。越慢光电定位越准 */
+#define STEER_RETURN_RPM     10.0f    /* 找到光电后转回零点的限速，输出轴 rpm */
+#define STEER_HOME_ACCEL     100.0f   /* 回零时的加速度上限，输出轴 rpm/s（100 = 0.2s 加到 20rpm）。
+                                         嫌启停还硬就再调小；回正完成后底盘会换成 SWERVE_STEER_ACCEL */
 #define STEER_HOME_OFFSET    0.0f     /* 光电触发点到"轮子朝前"的偏置，输出轴 ° */
 #define STEER_HOME_MAX_DEG   430.0f   /* 转这么多还没找到 → 失败 */
 #define STEER_HOME_TOL_DEG   0.5f     /* 回位到这个误差内算完成 */
@@ -42,6 +45,9 @@ uint8_t steer_home_fail_code(void);    /* 1 不在线  2 找不到光电  3 回�
 void steer_set_angle(float deg, float max_rpm);
 /** 当前相对零点的角度（输出轴 °），没回正时返回 0 */
 float steer_get_angle(void);
+/** 回正得到的零点（电机自身坐标 out_angle_deg，输出轴 °）。只有 HOME_DONE 后才有意义。
+ *  舵轮适配层用它作为"轮子朝车头正前方"的角度 */
+float steer_home_zero_deg(void);
 
 /* ---------------- 360° 精度测试 ----------------
  * 回正完成后调 steer_test_360()：负载朝找零方向再转一整圈，停在 +360°。

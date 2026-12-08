@@ -49,6 +49,16 @@ void motor_ctrl_set_speed(int idx, float shaft_rpm);
  */
 void motor_ctrl_set_pos(int idx, float shaft_deg, float max_shaft_rpm);
 
+/**
+ * 打开轨迹规划（让启停变柔），加速度上限为输出轴 rpm/s，<=0 关闭（默认关闭）。
+ *   速度模式：目标速度按这个加速度斜坡变化，不再阶跃。
+ *   位置模式：梯形速度曲线走到目标（匀加速 → 限速匀速 → 匀减速），
+ *             限速用 motor_ctrl_set_pos 的 max_shaft_rpm（<=0 用位置环 max_out）。
+ *             位置环跟踪曲线上的参考点并加速度前馈，到位后保持刚度不变。
+ * 例：100 rpm/s 表示 0.2 s 从 0 加到 20 rpm。可以随时调用，包括在 1ms 中断里。
+ */
+void motor_ctrl_set_accel(int idx, float shaft_rpm_per_s);
+
 /** 替换某个电机的 PID 参数（会清积分） */
 void motor_ctrl_set_param(int idx, const motor_pid_param_t *param);
 

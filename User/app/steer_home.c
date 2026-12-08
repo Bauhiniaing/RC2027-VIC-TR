@@ -6,7 +6,7 @@
 
 #define WAIT_ONLINE_MS  3000
 #define RETURN_MS       3000
-#define RETURN_RPM      STEER_HOME_RPM
+#define RETURN_RPM      STEER_RETURN_RPM
 
 static steer_home_state_t s_state = HOME_IDLE;
 static uint8_t  s_fail;
@@ -63,6 +63,7 @@ void steer_home_start(void)
 #else
     photo_set_poll_cb(on_photo);
 #endif
+    motor_ctrl_set_accel(STEER_MOTOR, STEER_HOME_ACCEL);   /* 启停走斜坡，不再一下打满电流 */
     s_fail = 0;
     s_t0 = HAL_GetTick();
     s_state = HOME_WAIT_ONLINE;
@@ -178,6 +179,8 @@ void steer_test_360(void)
 }
 
 const steer_test_t *steer_test_get(void) { return &s_test; }
+
+float steer_home_zero_deg(void) { return s_zero_deg; }
 
 float steer_get_angle(void)
 {
