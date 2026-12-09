@@ -64,6 +64,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/imu/hipnuc_data.c
     User/dm_motor/DM_Motor.c
     User/dm_motor/bsp_can_dm.c
+    User/unitree/unitree_motor.c
 )
 
 # Add include paths
@@ -76,6 +77,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     User/lcd
     User/imu
     User/dm_motor
+    User/unitree
 )
 
 # Add project symbols (macros)

@@ -24,6 +24,7 @@
 /* USER CODE BEGIN Includes */
 #include "bsp_crsf.h"
 #include "app_main.h"
+#include "unitree_motor.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -63,6 +64,7 @@ extern FDCAN_HandleTypeDef hfdcan2;
 extern FDCAN_HandleTypeDef hfdcan3;
 extern TIM_HandleTypeDef htim6;
 extern UART_HandleTypeDef huart7;
+extern UART_HandleTypeDef huart2;
 extern UART_HandleTypeDef huart10;
 /* USER CODE BEGIN EV */
 
@@ -232,6 +234,21 @@ void FDCAN2_IT0_IRQHandler(void)
   /* USER CODE BEGIN FDCAN2_IT0_IRQn 1 */
 
   /* USER CODE END FDCAN2_IT0_IRQn 1 */
+}
+
+/**
+  * @brief This function handles USART2 global interrupt.
+  */
+void USART2_IRQHandler(void)
+{
+  /* USER CODE BEGIN USART2_IRQn 0 */
+  unitree_uart_irq(&huart2);   /* 宇树 8010 的 485_1：自己的 FIFO+中断收发，不走 HAL */
+  return;
+  /* USER CODE END USART2_IRQn 0 */
+  HAL_UART_IRQHandler(&huart2);
+  /* USER CODE BEGIN USART2_IRQn 1 */
+
+  /* USER CODE END USART2_IRQn 1 */
 }
 
 /**

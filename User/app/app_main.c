@@ -20,6 +20,7 @@
 #include "vesc.h"
 #include "bsp_photo.h"
 #include "steer_home.h"
+#include "unitree_motor.h"
 #include <stdio.h>
 
 #define PRINT_PERIOD_MS 500  /* 打印 2Hz */
@@ -35,8 +36,19 @@ extern TIM_HandleTypeDef htim6;  /* CubeMX 生成在 main.c，1kHz 控制定时�
 static volatile uint8_t s_ready;  /* 初始化完成前中断里不做控制 */
 
 /* 在这里写要测试的电机，单位都是输出轴的 */
+/* ---------------- 宇树 8010 上电自转测试 ----------------
+ * 1 = 上电后 ID 为 UNITREE_TEST_ID 的电机以输出轴 UNITREE_TEST_SPD 匀速转；0 = 关
+ * 这个 ID 必须在 unitree_motor.c 的登记表里，否则无效。
+ * 收到第一帧反馈之前驱动只发卸力帧，所以电机一连上就开始转。⚠ 先架空！测完改回 0 */
+#define UNITREE_TEST_ENABLE  1
+#define UNITREE_TEST_ID      0      /* 测哪个 ID 的电机 */
+#define UNITREE_TEST_SPD     2.0f   /* 输出轴 rad/s（约 19 rpm），负数反转 */
+
 static void test_start(void)
 {
+#if UNITREE_TEST_ENABLE
+    unitree_set_speed(UNITREE_TEST_ID, UNITREE_TEST_SPD);
+#endif
     /* 2006 ID1 接 CAN2：输出轴转到 90°，限速 30 rpm。⚠ 板子要接电池供电，只插 USB 时 CAN 发不出去 */
     // motor_ctrl_set_pos(MOTOR_M2006_1, 90.0f, 30.0f);
     // motor_ctrl_set_speed(MOTOR_M2006_1, 60.0f); 
@@ -98,6 +110,21 @@ __attribute__((unused)) static void print_motors(void)
      *   st  : 反馈状态码 1=使能 0=失能 8=过压 9=欠压 A=过流 B=MOS过温 C=线圈过温 D=通信丢失 E=过载
      *   rx  : 距离上次收到反馈多少 ms (never = 从没收到过)
      *   mode/pmax/vmax/tmax : 从电机读回的寄存器, mode 应为 1(MIT); 0xFF/0 = 没读到 */
+    /* 宇树 8010: err 0=正常 1=过热 2=过流 3=过压 4=编码器; to=没回反馈次数 */
+    for (int b = 0; b < UNITREE_BUS_NUM; b++) {
+        const unitree_bus_stat_t *us = unitree_bus_stat((unitree_bus_t)b);
+        printf("485_%d tx=%lu rx=%lu crc=%lu uart_err=%lu\r\n", b + 1, (unsigned long)us->tx_frames,
+               (unsigned long)us->rx_frames, (unsigned long)us->crc_err, (unsigned long)us->uart_err);
+    }
+    printf("unitree unknown_id=%lu\r\n", (unsigned long)unitree_unknown_id_cnt);
+    for (uint8_t i = 0; i <= UNITREE_ID_MAX; i++) {
+        const unitree_motor_t *u = unitree_get(i);
+        if (u == NULL) continue;   /* 没登记的 ID */
+        printf("%-6s %s id%u T%3d err%u to=%-6lu deg%9.2f rad/s%7.2f Nm%6.2f\r\n",
+               unitree_cfg(i)->name, unitree_is_online(i) ? "ON" : "--", unitree_cfg(i)->id,
+               u->temp, u->merror, (unsigned long)u->timeout_cnt, u->out_deg, u->out_rad_s, u->out_Nm);
+    }
+
     static const char *const k_pwr[] = { "PROBE", "CLR", "ZERO", "EN", "RUN" };
     printf("DM tx_drop=%lu unknown_id=%lu\r\n",
            (unsigned long)DM_Motor_TxDropCnt, (unsigned long)DM_Motor_UnknownIdCnt);
@@ -207,6 +234,7 @@ void app_init(void)
     bsp_fdcan_init();
     int err = dji_motor_init();
     motor_ctrl_init();
+    unitree_init();   /* 宇树 8010：板载 485 USART2 / USART3，见 unitree_motor.h */
 
     LCD_Init();
     lcd_draw_static();
@@ -237,6 +265,7 @@ void app_1ms_tick(void)
     photo_tick_1ms();
     motor_ctrl_update();
     vesc_update();
+    unitree_tick_1ms();
     vofa_sample_isr();
 }
 
