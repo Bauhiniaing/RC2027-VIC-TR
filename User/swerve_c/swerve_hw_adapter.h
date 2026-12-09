@@ -10,11 +10,15 @@
  *  底盘照常进入 READY，真实那个轮子收到的指令和装上整车后完全一样。
  *  整车装好后把 SWERVE_REAL_MASK 改成 0x0F，补全 .c 里的电机映射即可。
  *
- *  ---- 遥控器（ELRS） ----
+ *  ---- 遥控器（ELRS），只用一个拨杆 ----
  *    SW1 拨到 SWERVE_RC_SW1_ON 档 = 遥控接管；其他档 / 失控 = 刹停
- *    SW2：0 = 车体系 ROBOT   1 = 场地系 FIELD（需陀螺仪）   2 = 锁 0° 走直线 LOCK_X
- *    左摇杆 前/后 = vx，左/右 = vy；右摇杆 左/右 = 旋转（左推 = 逆时针）
- *    按键 1 = 把当前车头方向设为场地系 0°（FIELD 模式用）
+ *    左摇杆 前/后 = 前进后退，左/右 = 左右平移；右摇杆 左/右 = 原地旋转（左推 = 逆时针）
+ *    SW2、右摇杆前后：不用
+ *
+ *  ---- 陀螺仪（坐标系）----
+ *    默认车体系：前推 = 朝车头走。SWERVE_RC_FIELD 改 1（或运行中调 SwerveAdapter_SetRcFrame）
+ *    切到场地系：前推永远朝 ZeroYaw 时车头的方向，和车现在朝哪无关。
+ *    陀螺仪离线时场地系自动退回车体系。
  *
  *  使用：
  *    1. 填下面标 TODO 的参数
@@ -57,7 +61,12 @@
 
 /* ---- 遥控器 ---- */
 #define SWERVE_RC_SW1_ON        2        /* SW1 在这一档才接管（2 = 拨到 PC0 一侧） */
-#define SWERVE_RC_ZERO_YAW_BTN  1        /* 按这个键把当前朝向设为场地系 0° */
+#define SWERVE_RC_FIELD         0        /* 开机坐标系：0 = 车体系，1 = 场地系（需陀螺仪） */
+#define SWERVE_RC_ZERO_YAW_BTN  1        /* 按这个键把当前车头方向设为场地系 0°；0 = 不用按键 */
+#define SWERVE_RC_DEADBAND      0.08f    /* 摇杆死区（0~1）。摇杆回中后车还会慢慢动 / 舵向自己偏，就调大 */
+
+/* ---- 停车 ---- */
+#define SWERVE_PARK_ENABLE      0        /* 1 = 停稳 2s 后四个舵向摆 X 形锁死；0 = 舵向保持原角度不动 */
 
 /* ---- 陀螺仪偏航方向：逆时针转车时 imu_yaw_deg() 变大填 +1，变小填 -1 ---- */
 #define SWERVE_IMU_YAW_SIGN     (+1.0f)
@@ -82,5 +91,21 @@ void SwerveAdapter_Start(void);
  * @return 0 = 正在遥控运行   1 = 等待中（还没就绪 / 没接管）   2 = 出错
  */
 int SwerveAdapter_Diag(const SwerveChassis *chassis, bool started, char *buf, int n);
+
+/* ---------------- 陀螺仪 / 坐标系接口（主循环里调用） ---------------- */
+
+/** 遥控用的坐标系：SWERVE_MODE_ROBOT（车体系）或 SWERVE_MODE_FIELD（场地系），其他值忽略 */
+void       SwerveAdapter_SetRcFrame(SwerveMode frame);
+SwerveMode SwerveAdapter_GetRcFrame(void);
+
+/** 陀螺仪是否在线（200ms 内收到过帧） */
+bool SwerveAdapter_ImuReady(void);
+
+/** 把当前车头方向设为场地系 0°。陀螺仪离线时不生效，返回 false。
+ *  通常比赛开始、车摆正后调一次（也可以用 SWERVE_RC_ZERO_YAW_BTN 按键） */
+bool SwerveAdapter_ZeroYaw(SwerveChassis *chassis);
+
+/** 车头相对场地系 0° 的朝向（°，逆时针为正）。陀螺仪离线返回 false */
+bool SwerveAdapter_GetYawDeg(const SwerveChassis *chassis, float *deg);
 
 #endif /* SWERVE_HW_ADAPTER_H */

@@ -36,7 +36,7 @@
  *            v
  *   速度限幅 --> 加速度限制 --> cmd_hook（你可以在这里按激光/定位改指令）
  *            v
- *   场地系模式时，用陀螺仪把指令转到车体系
+ *   场地系模式时，用   陀螺仪把指令转到车体系
  *            v
  *   指令≈0 ？--是--> 刹车；停稳一段时间后摆 X 形锁死
  *            |否
@@ -282,9 +282,9 @@ typedef struct {
      */
     uint32_t        (*get_us)(void);
 
-    SwerveImuIf       imu;                       /* 【可选】陀螺仪 */
+    SwerveImuIf       imu;                       /* 【可选】陀螺仪 */ 
     SwerveRemoteIf    remote;                    /* 【可选】遥控器 */
-    SwerveRangeIf     range[SWERVE_RANGE_NUM];   /* 【可选】激光测距 */
+    SwerveRangeIf     range[SWERVE_RANGE_NUM];   /* 【可选】激光测距 */ 
     SwerveLocalizerIf localizer;                 /* 【可选】定位 */
 
     /**
