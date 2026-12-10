@@ -166,6 +166,77 @@ static bool sw_imu_is_ready(void *ctx)
     return imu_is_online() != 0;
 }
 
+/* ---------------- 航向保持（cmd_hook，1ms 中断里执行） ----------------
+ * 底盘在「限幅 + 加速度限制之后、解算之前」调用，这里只改 cmd->wz。 */
+#define HDG_ROT_TH   0.02f   /* |wz| 小于它 = 操作手没在转，rad/s（和底盘停车阈值一致） */
+#define HDG_LIN_TH   0.02f   /* 平移速度大于它 = 车在走，m/s */
+
+static volatile uint8_t s_hdg_enable = SWERVE_HDG_HOLD_ENABLE;
+static volatile uint8_t s_hdg_active;
+static volatile float   s_hdg_err;       /* rad */
+static float   s_hdg_target;             /* 原始陀螺仪 yaw，rad */
+static uint8_t s_hdg_valid;
+
+static float wrap_pi(float a)
+{
+    while (a >  3.14159265f) a -= TWO_PI_F;
+    while (a < -3.14159265f) a += TWO_PI_F;
+    return a;
+}
+
+static void sw_cmd_hook(SwerveChassis *c, SwerveTwist *cmd, void *ctx)
+{
+    (void)c; (void)ctx;
+    bool moving   = fabsf(cmd->vx) > HDG_LIN_TH || fabsf(cmd->vy) > HDG_LIN_TH;
+    bool rotating = fabsf(cmd->wz) > HDG_ROT_TH;
+
+    if (!s_hdg_enable || !imu_is_online()) {
+        s_hdg_valid = 0;
+        s_hdg_active = 0;
+        s_hdg_err = 0.0f;
+        return;
+    }
+    /* 用原始 yaw（不减 ZeroYaw 的零点），按键重设场地零点时目标不会跳 */
+    float yaw = sw_imu_get_yaw(NULL);
+
+    if (rotating || !moving || !s_hdg_valid) {
+        /* 操作手在转 / 车停着 / 刚启用：跟随当前朝向，不纠正 */
+        s_hdg_target = yaw;
+        s_hdg_valid = 1;
+        s_hdg_active = 0;
+        s_hdg_err = 0.0f;
+        return;
+    }
+
+    float err = wrap_pi(s_hdg_target - yaw);
+    s_hdg_err = err;
+    s_hdg_active = 1;
+    if (fabsf(err) < SWERVE_HDG_DEADBAND_DEG * DEG2RAD) {
+        err = 0.0f;
+    }
+    float wz = SWERVE_HDG_KP * err;
+    const hipnuc_data_t *d = imu_get();
+    if (SWERVE_HDG_KD > 0.0f && (d->valid & HIPNUC_VALID_GYR)) {
+        wz -= SWERVE_HDG_KD * SWERVE_IMU_YAW_SIGN * d->gyr[2];   /* 角速度阻尼 */
+    }
+    cmd->wz = SwerveKin_Clamp(wz, SWERVE_HDG_MAX_WZ);
+}
+
+void SwerveAdapter_SetHeadingHold(bool on)
+{
+    s_hdg_enable = on ? 1u : 0u;
+}
+
+bool SwerveAdapter_HeadingHoldActive(void)
+{
+    return s_hdg_active != 0;
+}
+
+float SwerveAdapter_HeadingErrDeg(void)
+{
+    return s_hdg_err * RAD2DEG;
+}
+
 /* ---------------- 遥控器 ----------------
  * 在 Swerve_Update 里（1ms 中断）调用。返回 false = 不接管 → 没有上位机指令时就是零速刹停。 */
 /* 遥控用的坐标系：SWERVE_MODE_ROBOT 或 SWERVE_MODE_FIELD。
@@ -305,11 +376,12 @@ int SwerveAdapter_Diag(const SwerveChassis *c, bool started, char *buf, int n)
             snprintf(buf, n, "CENTER STICKS");   /* 拨上 SW1 时摇杆没回中，松手回中后才解锁 */
             return 1;
         }
-        if (s_rc_frame == SWERVE_MODE_FIELD) {
-            /* 场地系但陀螺仪离线 → 底盘实际按车体系走，提示出来 */
-            snprintf(buf, n, SwerveAdapter_ImuReady() ? "RUN FIELD" : "RUN FIELD noIMU");
-        } else {
-            snprintf(buf, n, "RUN ROBOT");
+        {
+            /* 后缀：+H = 航向保持打开且陀螺仪在线；noIMU = 要用陀螺仪但它离线（场地系 / 航向保持都失效） */
+            bool need_imu = (s_rc_frame == SWERVE_MODE_FIELD) || s_hdg_enable;
+            const char *sfx = !need_imu ? "" : !SwerveAdapter_ImuReady() ? " noIMU"
+                            : s_hdg_enable ? " +H" : "";
+            snprintf(buf, n, "RUN %s%s", s_rc_frame == SWERVE_MODE_FIELD ? "FIELD" : "ROBOT", sfx);
         }
         return 0;
 
@@ -375,6 +447,8 @@ bool SwerveAdapter_Init(SwerveChassis *chassis)
 
     hw.remote.read = sw_rc_read;
     hw.remote.ctx  = chassis;
+
+    hw.cmd_hook = sw_cmd_hook;      /* 航向保持（陀螺仪闭环） */
 
     return Swerve_Init(chassis, &cfg, &hw);
 }

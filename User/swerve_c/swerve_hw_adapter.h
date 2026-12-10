@@ -71,6 +71,16 @@
 /* ---- 陀螺仪偏航方向：逆时针转车时 imu_yaw_deg() 变大填 +1，变小填 -1 ---- */
 #define SWERVE_IMU_YAW_SIGN     (+1.0f)
 
+/* ---- 航向保持（陀螺仪闭环）----
+ * 车在平移、右摇杆没推时，锁住当前车头朝向：车被撞偏 / 走直线跑偏时自动转回来。
+ * 推右摇杆旋转期间不管；松开右摇杆的那一刻记下新朝向；车停下时不纠正（原地不会自己转）。
+ * 陀螺仪离线时自动关闭。⚠ 打开前先确认 SWERVE_IMU_YAW_SIGN 对了，反了车会越纠越偏（被 MAX_WZ 限住） */
+#define SWERVE_HDG_HOLD_ENABLE  1
+#define SWERVE_HDG_KP           2.0f     /* 偏 1 rad 给多少 rad/s 修正（2.0：偏 10° 修正 0.35 rad/s） */
+#define SWERVE_HDG_KD           0.05f    /* 用陀螺仪角速度做阻尼，修正来回摆就加大，0 = 不用 */
+#define SWERVE_HDG_MAX_WZ       0.5f     /* 修正角速度上限 rad/s */
+#define SWERVE_HDG_DEADBAND_DEG 0.5f     /* 误差小于这个不修正 °，防止小幅来回抖 */
+
 /**
  * @brief  初始化舵轮底盘（内部完成：VESC 反馈接收、DWT 时基、硬件接口、Swerve_Init）
  * @return Swerve_Init 的结果：false 表示参数或接口有问题
@@ -107,5 +117,12 @@ bool SwerveAdapter_ZeroYaw(SwerveChassis *chassis);
 
 /** 车头相对场地系 0° 的朝向（°，逆时针为正）。陀螺仪离线返回 false */
 bool SwerveAdapter_GetYawDeg(const SwerveChassis *chassis, float *deg);
+
+/** 航向保持开关（运行中可调，默认 SWERVE_HDG_HOLD_ENABLE） */
+void SwerveAdapter_SetHeadingHold(bool on);
+/** 航向保持此刻是否在起作用（打开 + 陀螺仪在线 + 车在平移且没推右摇杆） */
+bool SwerveAdapter_HeadingHoldActive(void);
+/** 航向保持目标与当前朝向的误差 °（调试显示用） */
+float SwerveAdapter_HeadingErrDeg(void);
 
 #endif /* SWERVE_HW_ADAPTER_H */
