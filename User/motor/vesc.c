@@ -69,17 +69,32 @@ static void send_packet(uint8_t controller_id, CAN_PACKET_ID cmd,
 }
 
 /* ---------------- 目标值 + 周期发送（只在 1ms 中断里调用 vesc_update） ---------------- */
-static volatile float s_target_erpm = 0.0f;
-static float s_out_erpm = 0.0f;    /* 斜坡后实际发出去的值 */
-static uint32_t s_elapsed_ms = 0;  /* vesc_update 开始跑后的毫秒数（到延时为止） */
+/* 本板挂的 VESC Controller ID，顺序即 vesc_idx_t 的下标 */
+static const uint8_t k_vesc_id[VESC_NUM] = { 31, 32, 33, 34 };
+
+static volatile float s_target_erpm[VESC_NUM];
+static float s_out_erpm[VESC_NUM];  /* 斜坡后实际发出去的值 */
+static uint32_t s_elapsed_ms = 0;   /* vesc_update 开始跑后的毫秒数（到延时为止） */
 static uint8_t s_send_div = 0;
 
-void vesc_set_erpm(float erpm) {
-  s_target_erpm = erpm; /* 主循环 / main() 里调用，只改变量，不直接发 CAN */
+void vesc_set_erpm(uint8_t idx, float erpm) {
+  if (idx >= VESC_NUM) {
+    return;
+  }
+  s_target_erpm[idx] = erpm; /* 主循环 / main() 里调用，只改变量，不直接发 CAN */
 }
 
-void vesc_set_shaft_rpm(float rpm) {
-  s_target_erpm = rpm * VESC_POLE_PAIRS;
+void vesc_set_shaft_rpm(uint8_t idx, float rpm) {
+  if (idx >= VESC_NUM) {
+    return;
+  }
+  s_target_erpm[idx] = rpm * VESC_POLE_PAIRS;
+}
+
+void vesc_set_erpm_all(float erpm) {
+  for (uint8_t i = 0; i < VESC_NUM; i++) {
+    s_target_erpm[i] = erpm;
+  }
 }
 
 void vesc_update(void) {
@@ -91,21 +106,70 @@ void vesc_update(void) {
   }
   s_send_div = 0;
 
-  /* 上电延时内目标强制为 0；之后按斜坡逼近目标 */
-  float target = 0.0f;
-  if (s_elapsed_ms >= VESC_START_DELAY_MS) {
-    target = clampf(s_target_erpm, -VESC_ERPM_MAX, VESC_ERPM_MAX);
-  }
   const float step = VESC_ERPM_RAMP * (float)VESC_SEND_DIV_MS / 1000.0f;
-  if (s_out_erpm < target - step) {
-    s_out_erpm += step;
-  } else if (s_out_erpm > target + step) {
-    s_out_erpm -= step;
-  } else {
-    s_out_erpm = target;
-  }
+  for (uint8_t i = 0; i < VESC_NUM; i++) {
+    /* 上电延时内目标强制为 0；之后按斜坡逼近目标 */
+    float target = 0.0f;
+    if (s_elapsed_ms >= VESC_START_DELAY_MS) {
+      target = clampf(s_target_erpm[i], -VESC_ERPM_MAX, VESC_ERPM_MAX);
+    }
+    if (s_out_erpm[i] < target - step) {
+      s_out_erpm[i] += step;
+    } else if (s_out_erpm[i] > target + step) {
+      s_out_erpm[i] -= step;
+    } else {
+      s_out_erpm[i] = target;
+    }
 
-  comm_can_set_rpm(VESC_CONTROLLER_ID, s_out_erpm);
+    comm_can_set_rpm(k_vesc_id[i], s_out_erpm[i]);
+  }
+}
+
+/* ---------------- 反馈：VESC 状态帧 (CAN_PACKET_STATUS = 9) ----------------
+ * 扩展帧 ID = controller_id | (9 << 8)，数据前 4 字节是大端 int32 的 ERPM。
+ * 只解析本板的 Controller ID，其他帧返回 0 交给后面的回调。 */
+#define VESC_CAN_PACKET_STATUS  9U
+#define VESC_STATUS_TIMEOUT_MS  100U   /* 超过这么久没收到就视为掉线 */
+
+static volatile float    s_fb_erpm[VESC_NUM];
+static volatile uint32_t s_fb_tick[VESC_NUM];   /* 0 = 从没收到过 */
+
+static uint8_t vesc_rx_cb(FDCAN_HandleTypeDef *hfdcan, const can_frame_t *f) {
+  (void)hfdcan;
+  if (!f->is_ext || (f->id >> 8) != VESC_CAN_PACKET_STATUS || f->len < 4) {
+    return 0;
+  }
+  uint8_t cid = (uint8_t)(f->id & 0xFFU);
+  for (uint8_t i = 0; i < VESC_NUM; i++) {
+    if (k_vesc_id[i] == cid) {
+      uint32_t u = ((uint32_t)f->data[0] << 24) | ((uint32_t)f->data[1] << 16) |
+                   ((uint32_t)f->data[2] << 8) | (uint32_t)f->data[3];
+      s_fb_erpm[i] = (float)(int32_t)u;
+      s_fb_tick[i] = HAL_GetTick();
+      return 1;
+    }
+  }
+  return 0;
+}
+
+void vesc_init(void) {
+  (void)bsp_fdcan_register_rx(VESC_FDCAN, vesc_rx_cb);
+}
+
+bool vesc_get_erpm(uint8_t idx, float *erpm) {
+  if (idx >= VESC_NUM || erpm == NULL) {
+    return false;
+  }
+  uint32_t t = s_fb_tick[idx];
+  if (t == 0U || (HAL_GetTick() - t) > VESC_STATUS_TIMEOUT_MS) {
+    return false;
+  }
+  *erpm = s_fb_erpm[idx];
+  return true;
+}
+
+float vesc_get_out_erpm(uint8_t idx) {
+  return (idx < VESC_NUM) ? s_out_erpm[idx] : 0.0f;
 }
 
 void comm_can_set_duty(uint8_t controller_id, float duty) {

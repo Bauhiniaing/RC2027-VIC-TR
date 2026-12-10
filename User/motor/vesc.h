@@ -15,10 +15,16 @@ extern "C" {
 #define VESC_FDCAN (&hfdcan2)
 #endif
 
-/* 控制器 ID，要和 VESC Tool 里的 Controller ID 一致 */
-#ifndef VESC_CONTROLLER_ID
-#define VESC_CONTROLLER_ID  32
-#endif
+/* ---------------- 本板挂的 VESC 控制器 ----------------
+ * 下标 0~3 对应 vesc.c 里的 ID 表 {31, 32, 33, 34}，顺序可以按电机位置调整。
+ * 每个 VESC Tool 里的 Controller ID 必须和表中一致，且互不相同。 */
+typedef enum {
+	VESC_U10_1 = 0,  /**< Controller ID 31 */
+	VESC_U10_2,      /**< Controller ID 32 */
+	VESC_U10_3,      /**< Controller ID 33 */
+	VESC_U10_4,      /**< Controller ID 34 */
+	VESC_NUM
+} vesc_idx_t;
 /* 发送周期（1ms 中断里的计数，5 = 200Hz） */
 #ifndef VESC_SEND_DIV_MS
 #define VESC_SEND_DIV_MS    5
@@ -67,12 +73,20 @@ typedef enum {
 	CAN_PACKET_SET_CURRENT_HANDBRAKE_REL = 13,
 } CAN_PACKET_ID;
 
-/* 目标转速（ERPM）：主循环里调用，中断里按周期发送 */
-void vesc_set_erpm(float erpm);
+/* 目标转速（ERPM）：主循环里调用，中断里按周期发送。idx = VESC_U10_1 ~ VESC_U10_4 */
+void vesc_set_erpm(uint8_t idx, float erpm);
 /* 目标转速（电机轴机械 rpm）：内部乘 VESC_POLE_PAIRS 换成 ERPM */
-void vesc_set_shaft_rpm(float rpm);
-/* 1ms 中断里调用：每 VESC_SEND_DIV_MS 次发一帧速度指令 */
+void vesc_set_shaft_rpm(uint8_t idx, float rpm);
+/* 四台一起设同一个目标（四轮直行/统一测试用） */
+void vesc_set_erpm_all(float erpm);
+/* 1ms 中断里调用：每 VESC_SEND_DIV_MS 次给每台各发一帧速度指令 */
 void vesc_update(void);
+/* 上电调用一次：挂接 VESC 状态帧接收回调（反馈 ERPM） */
+void vesc_init(void);
+/* 读某台 VESC 最近一次的 ERPM 反馈；从没收到或超时（100 ms）返回 false */
+bool vesc_get_erpm(uint8_t idx, float *erpm);
+/* 斜坡后实际发给某台 VESC 的 ERPM（调试显示用） */
+float vesc_get_out_erpm(uint8_t idx);
 
 /* VESC CAN 控制发送接口（输入超出范围会被限幅，NaN 按 0 处理） */
 void comm_can_set_duty(uint8_t controller_id, float duty);

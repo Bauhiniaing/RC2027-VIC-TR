@@ -24,6 +24,7 @@
 #include "steer_home.h"
 #include "arm.h"
 #include "unitree_motor.h"
+#include "swerve_hw_adapter.h"
 #include <stdio.h>
 #include <math.h>
 
@@ -37,6 +38,11 @@
 extern TIM_HandleTypeDef htim6;  /* CubeMX 生成在 main.c，1kHz 控制定时器 */
 
 static volatile uint8_t s_ready;  /* 初始化完成前中断里不做控制 */
+
+/* 舵轮底盘：遥控器 → 解算 → 3508 舵向 + U10 驱动。舵向光电回正完成后才开始跑 */
+static SwerveChassis s_chassis;
+static volatile uint8_t s_swerve_ok;
+static volatile uint8_t s_swerve_started;   /* 1 = 回正完成，底盘已经开始跑 */
 
 /* 在这里写要测试的电机，单位都是输出轴的 */
 /* ---------------- 宇树 8010 上电自转测试 ----------------
@@ -92,7 +98,7 @@ static void test_start(void)
  * 推得越多转得越快，回中停；遥控器失控时摇杆返回 0，电机停。
  * 3508 ID1 现在是舵向电机，由 steer_home.c 上电回正，摇杆不再控制它。
  * ⚠ 先把电机架空，最大速度先设小，确认方向和响应正常再加。 */
-#define RC_TEST_ENABLE      1
+#define RC_TEST_ENABLE      0
 #define RC_TEST_PERIOD_MS   10       /* 100Hz 更新目标值 */
 #define RC_U10_MAX_ERPM     10000.0f /* 左摇杆推满时 U10 的电转速 ERPM（VESC 斜坡 10000 ERPM/s） */
 
@@ -114,6 +120,8 @@ static void rc_test(void)
     if (k1 && !last_k1) arm_teach();
     last_k1 = k1;
 #endif
+    /* 3508 ID1 归 steer_home 管，这里不再用摇杆控制它 */
+    vesc_set_erpm_all(sk.ly * RC_U10_MAX_ERPM);
 }
 
 __attribute__((unused)) static void print_motors(void)
@@ -184,6 +192,102 @@ __attribute__((unused)) static void print_motors(void)
 }
 
 /* 屏幕：开机画一次固定内容 */
+static void lcd_draw_static(void)
+{
+    LCD_Fill(0, 0, LCD_W, LCD_H, BLACK);
+}
+
+/* 屏幕：周期刷新的内容（只重画数字，不清屏，避免闪烁） */
+static void lcd_draw_status(void)
+{
+    uint32_t t = HAL_GetTick() / 1000;
+    LCD_Printf(4, 4, WHITE, BLACK, 16, "up %02lu:%02lu:%02lu",
+               (unsigned long)(t / 3600), (unsigned long)(t / 60 % 60), (unsigned long)(t % 60));
+
+    for (int b = 1; b <= 3; b++) {
+        FDCAN_HandleTypeDef *h = (b == 1) ? &hfdcan1 : (b == 2) ? &hfdcan2 : &hfdcan3;
+        const bsp_fdcan_stat_t *s = bsp_fdcan_get_stat(h);
+        LCD_Printf(4, 6 + b * 20, s->bus_off_cnt ? RED : GREEN, BLACK, 16,
+                   "CAN%d rx%-8lu tx%-8lu", b, (unsigned long)s->rx_cnt, (unsigned long)s->tx_cnt);
+    }
+
+    int online = 0;
+    for (int i = 0; i < dji_motor_count(); i++) online += dji_motor_is_online(i);
+    LCD_Printf(4, 90, online ? GREEN : YELLOW, BLACK, 24, "motor %2d/%-2d", online, dji_motor_count());
+
+    /* 遥控器：连上显示绿色 + 上行链路质量 + 前 4 路通道(us)；失控显示红色 */
+    const crsf_link_t *lk = crsf_get_link();
+    const crsf_stat_t *st = crsf_get_stat();
+    if (crsf_is_connected()) {
+        LCD_Printf(4, 120, GREEN, BLACK, 16, "RC OK  LQ%3u%% -%3udBm   ", lk->up_lq, lk->up_rssi1);
+    } else {
+        LCD_Printf(4, 120, RED, BLACK, 16, "RC LOST rx%-8lu crc%-5lu",
+                   (unsigned long)st->rx_bytes, (unsigned long)st->crc_err);
+    }
+    /* 底盘（左）：一句话说明现在为什么不动 / 在跑什么模式
+     *   WAIT HOME     舵向还在光电回正
+     *   NO 3508 w1    舵向电机没反馈
+     *   NO VESC FB w1 收不到 VESC 状态帧 → VESC Tool 打开 CAN Status 1，或 SWERVE_DRIVE_USE_FB 改 0
+     *   SW1=x need 2  拨杆 1 没拨到接管档
+     *   RC LOST       遥控器失联
+     *   RUN ROBOT     正在遥控（SW2 选模式）
+     *   FAULT fXX     01 舵向掉线 02 驱动掉线，要重新上电 */
+    {
+        char d[24];
+        int lv = s_swerve_ok ? SwerveAdapter_Diag(&s_chassis, s_swerve_started, d, sizeof(d))
+                             : (snprintf(d, sizeof(d), "INIT FAILED"), 2);
+        LCD_Printf(4, 140, lv == 0 ? GREEN : lv == 1 ? YELLOW : RED, BLACK, 16, "%-19s", d);
+    }
+    /* 右：回正没完成显示回正状态；完成后显示右前轮 目标 t / 实际 m 舵角（底盘坐标，°） */
+    if (steer_home_state() == HOME_FAIL)
+        LCD_Printf(164, 140, RED, BLACK, 16, "HM FAIL%u   ", steer_home_fail_code());
+    else if (steer_home_state() == HOME_DONE)
+        LCD_Printf(164, 140, CYAN, BLACK, 16, "t%+4.0f m%+4.0f",
+                   s_chassis.target[SWERVE_LCD_WHEEL].angle * 57.2957795f,
+                   s_chassis.meas[SWERVE_LCD_WHEEL].angle * 57.2957795f);
+    else
+        LCD_Printf(164, 140, YELLOW, BLACK, 16, "HM %-5s    ", steer_home_state_name());
+    /* 换算后的摇杆：前推、右推都应该是正数，用来核对方向 */
+    rc_sticks_t sk = crsf_get_sticks();
+    LCD_Printf(4, 160, CYAN, BLACK, 16, "L%+5.2f %+5.2f R%+5.2f %+5.2f ", sk.lx, sk.ly, sk.rx, sk.ry);
+    /* 拨杆档位(0/1/2) + 6 个按键(1 = 按下)，用来核对新遥控器 */
+    LCD_Printf(4, 174, CYAN, BLACK, 16, "SW %d %d  KEY %d%d%d%d%d%d   ",
+               crsf_get_sw1(), crsf_get_sw2(),
+               crsf_get_button(1), crsf_get_button(2), crsf_get_button(3),
+               crsf_get_button(4), crsf_get_button(5), crsf_get_button(6));
+
+    /* 陀螺仪：在线显示 roll/pitch/yaw；离线显示收到的字节数和 CRC 错，用来查接线 */
+    const imu_stat_t *is = imu_get_stat();
+    if (imu_is_online()) {
+        LCD_Printf(4, 190, GREEN, BLACK, 16, "IMU R%+6.1f P%+6.1f Y%+6.1f ",
+                   imu_roll_deg(), imu_pitch_deg(), imu_yaw_deg());
+    } else {
+        LCD_Printf(4, 190, RED, BLACK, 16, "IMU LOST b%-7lu crc%-6lu",
+                   (unsigned long)is->bytes, (unsigned long)is->crc_err);
+    }
+
+    /* 驱动 VESC（右前轮）：set = 正在发给它的 ERPM（斜坡后），fb = 它回报的 ERPM，"--" = 收不到状态帧
+     *   推摇杆 set 不变 → 底盘没接管（看上面一行）；set 变了 fb 不跟 → VESC 那边的问题（ID/模式/限流/ERPM 太低启动不了） */
+    {
+        float fb;
+        uint8_t vi = (uint8_t)VESC_U10_2;
+        if (vesc_get_erpm(vi, &fb))
+            LCD_Printf(4, 210, GREEN, BLACK, 16, "V32 set%+7.0f fb%+7.0f  ", vesc_get_out_erpm(vi), fb);
+        else
+            LCD_Printf(4, 210, YELLOW, BLACK, 16, "V32 set%+7.0f fb --      ", vesc_get_out_erpm(vi));
+    }
+
+    /* 光电对比（挡住时变黄）：
+     *   E13 中断：第 2 个数=当前是否挡住  hit=有效触发次数  edge=中断总次数（比 hit 多 = 有抖动）
+     *   E9  轮询：第 2 个数=消抖后状态    hit=遮挡次数 */
+    /* 屏幕是 280x240 横屏，下面没地方了，放在第一行和 motor 行的右边空白处；次数只显示后 3 位 */
+    const photo_t *pe = photo_exti(), *pp = photo_poll();
+    LCD_Printf(104, 4, pe->state ? YELLOW : WHITE, BLACK, 16, "E13 %d h%-3lu e%-3lu",
+               pe->state, (unsigned long)(pe->hits % 1000), (unsigned long)(pe->edges % 1000));
+    LCD_Printf(148, 94, pp->state ? YELLOW : WHITE, BLACK, 16, "E9  %d h%-3lu",
+               pp->state, (unsigned long)(pp->hits % 1000));
+}
+
 void app_init(void)
 {
     crsf_init();      /* ELRS 接收机：UART7 PE7/PE8 */
@@ -212,6 +316,8 @@ void app_init(void)
     vofa_init(VOFA_MOTOR);
     test_start();
     steer_home_start();   /* 3508 ID1 上电回正（光电见 STEER_HOME_USE_EXTI），见 steer_home.h */
+    s_swerve_ok = SwerveAdapter_Init(&s_chassis);   /* 内部会 vesc_init() 挂 VESC 反馈 */
+    if (!s_swerve_ok) printf("SwerveAdapter_Init failed!\r\n");
     s_ready = 1;
 
     if (HAL_TIM_Base_Start_IT(&htim6) != HAL_OK) {
@@ -225,6 +331,13 @@ void app_1ms_tick(void)
 {
     if (!s_ready) return;
     photo_tick_1ms();
+    /* 底盘必须在 motor_ctrl_update / vesc_update 之前：本周期算出的目标本周期就发出去。
+     * 回正完成前不跑，避免和 steer_home 抢 3508 */
+    if (s_swerve_ok && steer_home_state() == HOME_DONE) {
+        static uint8_t started;
+        if (!started) { SwerveAdapter_Start(); started = 1; s_swerve_started = 1; }   /* 换成转向用的加速度 */
+        Swerve_Update(&s_chassis);
+    }
     motor_ctrl_update();
     vesc_update();
     unitree_tick_1ms();
@@ -278,18 +391,6 @@ void app_loop(void)
     arm_poll();       /* 机械臂插补，内部 10ms 一次 */
 #endif
     steer_home_poll();
-    /* 360° 精度测试：回正完成后停 1 秒，自动转一圈（只转一次，重新上电再测） */
-    {
-        static uint32_t done_tick;
-        static uint8_t  tested;
-        if (!tested && steer_home_state() == HOME_DONE) {
-            if (done_tick == 0) done_tick = now;
-            else if (now - done_tick >= 1000) {
-                steer_test_360();
-                tested = 1;
-            }
-        }
-    }
 #if RC_TEST_ENABLE
     if (now - last_rc >= RC_TEST_PERIOD_MS) {
         last_rc = now;

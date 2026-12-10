@@ -1,0 +1,380 @@
+/**
+ * @file    swerve_hw_adapter.c
+ * @brief   舵轮硬件适配实现：3508 舵向 + U10 (VESC) 驱动 + ELRS 遥控 + HiPNUC 陀螺仪
+ *
+ *  轮位 i 的约定见 swerve_chassis.h：0 左前、1 右前、2 右后、3 左后。
+ *  下面几张表决定每个轮子用哪个电机，以及方向和零点。
+ *  SWERVE_REAL_MASK 没置位的轮子走虚拟轮，不碰任何电机。
+ */
+#include "swerve_hw_adapter.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "main.h"
+#include "motor_cfg.h"
+#include "motor_ctrl.h"
+#include "dji_motor.h"
+#include "vesc.h"
+#include "steer_home.h"
+#include "bsp_crsf.h"
+#include "bsp_imu.h"
+
+#define DEG2RAD     0.0174532925f
+#define RAD2DEG     57.2957795f
+#define TWO_PI_F    6.28318530717959f
+
+/* ---- 电机映射（轮位 -> 舵向 3508 / 驱动 U10） ----
+ * 右前（轮位 1）是现在唯一的真实舵轮：3508 ID1 + VESC ID32（VESC_U10_2）。
+ * 其他三个是整车的预留，装好后按实际接线确认（TODO）。
+ * VESC_U10_x 和 Controller ID 的对应见 vesc.c 的 k_vesc_id：U10_1=31 U10_2=32 U10_3=33 U10_4=34 */
+static const int        k_steer_motor[SWERVE_WHEEL_NUM] = { MOTOR_M3508_2, MOTOR_M3508_1, MOTOR_M3508_3, MOTOR_M3508_4 };
+static const vesc_idx_t k_drive_vesc[SWERVE_WHEEL_NUM]  = { VESC_U10_1,    VESC_U10_2,    VESC_U10_3,    VESC_U10_4 };
+
+/* ---- TODO：方向（单轮测试时按使用说明里的表逐项核对） ----
+ * 舵向：逻辑角 +90° 时轮子应朝车体左侧；反了改 -1
+ * 驱动：舵角 0°、给正速度时轮子应往车头方向滚；反了改 -1 */
+static const float k_steer_sign[SWERVE_WHEEL_NUM] = { 1.0f, 1.0f, 1.0f, 1.0f };
+static const float k_drive_sign[SWERVE_WHEEL_NUM] = { 1.0f, 1.0f, 1.0f, 1.0f };
+
+/* ---- 舵向零点（deg）：轮子朝车头正前时，3508 输出轴的角度 ----
+ * 由 steer_home 光电回正的电机（STEER_MOTOR）用回正结果，忽略这里的值；
+ * 其他电机没有光电，用这里的值（0 = 上电前手动把轮子摆正）。 */
+static const float k_steer_zero_deg[SWERVE_WHEEL_NUM] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+/* 轮位索引，作为各接口的 ctx 传回来（ctx 指向这里的元素） */
+static uint8_t k_wheel_id[SWERVE_WHEEL_NUM] = { 0, 1, 2, 3 };
+
+/* 虚拟轮：记住最后一次设定值，读的时候原样返回 */
+static float s_virt_angle[SWERVE_WHEEL_NUM];
+static float s_virt_speed[SWERVE_WHEEL_NUM];
+
+static inline bool is_real(uint8_t w) { return (SWERVE_REAL_MASK >> w) & 1u; }
+
+static float steer_zero(uint8_t w)
+{
+    return (k_steer_motor[w] == STEER_MOTOR) ? steer_home_zero_deg() : k_steer_zero_deg[w];
+}
+
+/* ---------------- 时基：DWT 周期计数器，微秒 ----------------
+ * CYCCNT 在 480MHz 下约 8.9s 回绕一次，直接 CYCCNT/480 会在回绕时从 894 万 us 跳回 0，
+ * 返回值就不是「32 位自然回绕」，底盘算出的 dt 会错一次。
+ * 这里按增量累加，返回值在 2^32 us（约 71 分钟）处正常回绕。
+ * 只被 Swerve_Update 调用（同一个中断），不用加锁。 */
+static void dwt_init(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0U;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
+
+static uint32_t get_us(void)
+{
+    static uint32_t last_cyc, us, frac;
+    uint32_t cyc_per_us = SystemCoreClock / 1000000U;
+    uint32_t now = DWT->CYCCNT;
+
+    frac += now - last_cyc;
+    last_cyc = now;
+    us   += frac / cyc_per_us;
+    frac %= cyc_per_us;
+    return us;
+}
+
+/* ---------------- 舵向（3508，位置环在 motor_ctrl 里） ----------------
+ * 逻辑角 a（rad）与电机输出轴角 p（deg）：p = sign·a_deg + zero，a = sign·(p - zero) */
+static void sw_steer_set_angle(void *ctx, float rad)
+{
+    uint8_t w = *(const uint8_t *)ctx;
+    if (!is_real(w)) {
+        s_virt_angle[w] = rad;
+        return;
+    }
+    float phys = k_steer_sign[w] * (rad * RAD2DEG) + steer_zero(w);
+    motor_ctrl_set_pos(k_steer_motor[w], phys, SWERVE_STEER_MAX_RPM);
+}
+
+static float sw_steer_get_angle(void *ctx)
+{
+    uint8_t w = *(const uint8_t *)ctx;
+    if (!is_real(w)) {
+        return s_virt_angle[w];
+    }
+    const dji_motor_t *m = dji_motor_get(k_steer_motor[w]);
+    return k_steer_sign[w] * (m->out_angle_deg - steer_zero(w)) * DEG2RAD;
+}
+
+static void sw_steer_set_free(void *ctx)
+{
+    uint8_t w = *(const uint8_t *)ctx;
+    if (is_real(w)) {
+        motor_ctrl_off(k_steer_motor[w]);
+    }
+}
+
+static bool sw_steer_is_online(void *ctx)
+{
+    uint8_t w = *(const uint8_t *)ctx;
+    return !is_real(w) || dji_motor_is_online(k_steer_motor[w]) != 0;
+}
+
+/* ---------------- 驱动（U10 / VESC，速度用 ERPM） ----------------
+ *   轮子线速 v → 轮转速 n_w = v/(2πr)·60 → 电机机械转速 = n_w·减速比 → ERPM = ·极对数 */
+#define MPS_PER_ERPM  (TWO_PI_F * SWERVE_WHEEL_RADIUS_M / 60.0f / SWERVE_DRIVE_GEAR / VESC_POLE_PAIRS)
+
+static void sw_drive_set_speed(void *ctx, float mps)
+{
+    uint8_t w = *(const uint8_t *)ctx;
+    s_virt_speed[w] = mps;      /* 虚拟轮的读数；SWERVE_DRIVE_USE_FB=0 时真实轮也用它当反馈 */
+    if (!is_real(w)) {
+        return;
+    }
+    vesc_set_erpm((uint8_t)k_drive_vesc[w], k_drive_sign[w] * mps / MPS_PER_ERPM);
+}
+
+static float sw_drive_get_speed(void *ctx)
+{
+    uint8_t w = *(const uint8_t *)ctx;
+    float erpm = 0.0f;
+    if (!is_real(w) || !SWERVE_DRIVE_USE_FB) {
+        return s_virt_speed[w];
+    }
+    if (!vesc_get_erpm((uint8_t)k_drive_vesc[w], &erpm)) {
+        return 0.0f;    /* 掉线时由 is_online 报故障，这里给 0 即可 */
+    }
+    return k_drive_sign[w] * erpm * MPS_PER_ERPM;
+}
+
+static bool sw_drive_is_online(void *ctx)
+{
+    uint8_t w = *(const uint8_t *)ctx;
+    float erpm;
+    return !is_real(w) || !SWERVE_DRIVE_USE_FB || vesc_get_erpm((uint8_t)k_drive_vesc[w], &erpm);
+}
+
+/* ---------------- 陀螺仪 ---------------- */
+static float sw_imu_get_yaw(void *ctx)
+{
+    (void)ctx;
+    return SWERVE_IMU_YAW_SIGN * imu_yaw_deg() * DEG2RAD;
+}
+
+static bool sw_imu_is_ready(void *ctx)
+{
+    (void)ctx;
+    return imu_is_online() != 0;
+}
+
+/* ---------------- 遥控器 ----------------
+ * 在 Swerve_Update 里（1ms 中断）调用。返回 false = 不接管 → 没有上位机指令时就是零速刹停。 */
+/* 遥控用的坐标系：SWERVE_MODE_ROBOT 或 SWERVE_MODE_FIELD。
+ * 主循环里 SwerveAdapter_SetRcFrame 写、1ms 中断里读，单个变量写入是原子的，不用加锁 */
+static volatile SwerveMode s_rc_frame = SWERVE_RC_FIELD ? SWERVE_MODE_FIELD : SWERVE_MODE_ROBOT;
+
+/* 1 = 已解锁（拨上 SW1 时摇杆都在中位）。拨下 SW1 / 失控清零 */
+static volatile uint8_t s_rc_armed;
+
+/* 摇杆死区：死区内 = 0，死区外重新拉伸到 0~1，推满仍是 1。
+ * 摇杆回中不准（中位偏几个 %）时，不会产生一个很小的速度让车自己动 */
+static float rc_deadband(float v)
+{
+    const float d = SWERVE_RC_DEADBAND;
+    if (v >  d) return (v - d) / (1.0f - d);
+    if (v < -d) return (v + d) / (1.0f - d);
+    return 0.0f;
+}
+
+static bool sw_rc_read(void *ctx, SwerveTwist *cmd, SwerveMode *mode)
+{
+    SwerveChassis *c = (SwerveChassis *)ctx;
+
+    /* 只有一个开关：SW1 拨到接管档才动，其他档 / 失控 → 返回 false → 刹停 */
+    if (!crsf_is_connected() || crsf_get_sw1() != SWERVE_RC_SW1_ON) {
+        s_rc_armed = 0;
+        return false;
+    }
+
+    rc_sticks_t s = crsf_get_sticks();   /* 前推 / 右推为正 */
+    float lx = rc_deadband(s.lx);
+    float ly = rc_deadband(s.ly);
+    float rx = rc_deadband(s.rx);
+
+    /* 解锁保护：拨上 SW1 的那一刻摇杆必须都在中位，否则不动，等摇杆回中。
+     * 防止开关一拨，车就按没回中的摇杆冲出去 */
+    if (!s_rc_armed) {
+        if (lx != 0.0f || ly != 0.0f || rx != 0.0f) {
+            return false;
+        }
+        s_rc_armed = 1;
+    }
+
+#if SWERVE_RC_ZERO_YAW_BTN > 0
+    if (crsf_get_button(SWERVE_RC_ZERO_YAW_BTN)) {
+        Swerve_ZeroYaw(c);
+    }
+#else
+    (void)c;
+#endif
+
+    cmd->vx =  ly * SWERVE_MAX_V_MPS;    /* 前 = +x */
+    cmd->vy = -lx * SWERVE_MAX_V_MPS;    /* 左 = +y，摇杆右推为正，取反 */
+    cmd->wz = -rx * SWERVE_MAX_W_RADPS;  /* 逆时针 = +，右摇杆左推 = 逆时针 */
+
+    /* 坐标系不再由拨杆决定。FIELD 时陀螺仪离线，底盘会自动按 ROBOT 处理 */
+    *mode = s_rc_frame;
+    return true;
+}
+
+/* ---------------- 陀螺仪 / 坐标系接口 ---------------- */
+void SwerveAdapter_SetRcFrame(SwerveMode frame)
+{
+    if (frame == SWERVE_MODE_ROBOT || frame == SWERVE_MODE_FIELD) {
+        s_rc_frame = frame;
+    }
+}
+
+SwerveMode SwerveAdapter_GetRcFrame(void)
+{
+    return s_rc_frame;
+}
+
+bool SwerveAdapter_ImuReady(void)
+{
+    return imu_is_online() != 0;
+}
+
+bool SwerveAdapter_ZeroYaw(SwerveChassis *chassis)
+{
+    if (chassis == NULL || !SwerveAdapter_ImuReady()) {
+        return false;
+    }
+    Swerve_ZeroYaw(chassis);
+    return true;
+}
+
+bool SwerveAdapter_GetYawDeg(const SwerveChassis *chassis, float *deg)
+{
+    float rad;
+    if (deg == NULL || !Swerve_GetYaw(chassis, &rad)) {
+        return false;
+    }
+    *deg = rad * RAD2DEG;
+    return true;
+}
+
+/* ---------------- 对外 ---------------- */
+int SwerveAdapter_Diag(const SwerveChassis *c, bool started, char *buf, int n)
+{
+    if (c == NULL || buf == NULL || n <= 0) {
+        return 2;
+    }
+    if (!started) {
+        snprintf(buf, n, "WAIT HOME");          /* 舵向光电回正还没完成 */
+        return 1;
+    }
+
+    switch (Swerve_GetState(c)) {
+    case SWERVE_STATE_INIT:
+        /* 找出是哪个真实电机还没上线 */
+        for (uint8_t w = 0; w < SWERVE_WHEEL_NUM; w++) {
+            float erpm;
+            if (!is_real(w)) continue;
+            if (!dji_motor_is_online(k_steer_motor[w])) {
+                snprintf(buf, n, "NO 3508 w%u", w);
+                return 1;
+            }
+            if (SWERVE_DRIVE_USE_FB && !vesc_get_erpm((uint8_t)k_drive_vesc[w], &erpm)) {
+                snprintf(buf, n, "NO VESC FB w%u", w);   /* VESC Tool 打开 CAN Status 1 */
+                return 1;
+            }
+        }
+        snprintf(buf, n, "INIT");
+        return 1;
+
+    case SWERVE_STATE_READY:
+        if (!crsf_is_connected()) {
+            snprintf(buf, n, "RC LOST");
+            return 1;
+        }
+        if (crsf_get_sw1() != SWERVE_RC_SW1_ON) {
+            snprintf(buf, n, "SW1=%d need %d", crsf_get_sw1(), SWERVE_RC_SW1_ON);
+            return 1;
+        }
+        if (!s_rc_armed) {
+            snprintf(buf, n, "CENTER STICKS");   /* 拨上 SW1 时摇杆没回中，松手回中后才解锁 */
+            return 1;
+        }
+        if (s_rc_frame == SWERVE_MODE_FIELD) {
+            /* 场地系但陀螺仪离线 → 底盘实际按车体系走，提示出来 */
+            snprintf(buf, n, SwerveAdapter_ImuReady() ? "RUN FIELD" : "RUN FIELD noIMU");
+        } else {
+            snprintf(buf, n, "RUN ROBOT");
+        }
+        return 0;
+
+    default:
+        snprintf(buf, n, "FAULT f%02lX", (unsigned long)Swerve_GetFault(c));   /* 01 舵向掉线 02 驱动掉线 */
+        return 2;
+    }
+}
+
+void SwerveAdapter_Start(void)
+{
+    for (uint8_t w = 0; w < SWERVE_WHEEL_NUM; w++) {
+        if (is_real(w)) {
+            motor_ctrl_set_accel(k_steer_motor[w], SWERVE_STEER_ACCEL);
+        }
+    }
+}
+
+bool SwerveAdapter_Init(SwerveChassis *chassis)
+{
+    SwerveConfig cfg;
+    SwerveHw hw;
+    int i;
+
+    if (chassis == NULL) {
+        return false;
+    }
+    memset(&hw, 0, sizeof(hw));
+
+    Swerve_DefaultConfig(&cfg, SWERVE_WHEELBASE_M, SWERVE_TRACK_M);
+    cfg.max_vx = SWERVE_MAX_V_MPS;
+    cfg.max_vy = SWERVE_MAX_V_MPS;
+    cfg.max_wz = SWERVE_MAX_W_RADPS;
+    /* 单轮最高轮速 = VESC 软件限幅对应的线速度 */
+    cfg.max_wheel_speed = VESC_ERPM_MAX * MPS_PER_ERPM;
+    /* VESC 自己还有一道斜坡（VESC_ERPM_RAMP）。底盘的加速度如果比它大，实际轮速跟不上指令，
+     * 余弦补偿和停稳判断都会失真。这里取两者较小的，并留 10% 余量 */
+    cfg.max_accel = fminf(SWERVE_MAX_ACCEL, 0.9f * VESC_ERPM_RAMP * MPS_PER_ERPM);
+    /* 停车时舵向保持原角度，不摆 X 形（摆 X 形会让轮子在没推摇杆时自己转到 ±45°） */
+    cfg.park_enable = SWERVE_PARK_ENABLE;
+
+    vesc_init();    /* 挂接 VESC 状态帧接收（VESC Tool 里要打开 CAN Status 1） */
+    dwt_init();
+
+    for (i = 0; i < SWERVE_WHEEL_NUM; i++) {
+        hw.steer[i].set_angle  = sw_steer_set_angle;
+        hw.steer[i].get_angle  = sw_steer_get_angle;
+        hw.steer[i].set_free   = sw_steer_set_free;
+        hw.steer[i].is_online  = sw_steer_is_online;
+        hw.steer[i].ctx        = &k_wheel_id[i];
+
+        hw.drive[i].set_speed  = sw_drive_set_speed;
+        hw.drive[i].get_speed  = sw_drive_get_speed;
+        hw.drive[i].is_online  = sw_drive_is_online;
+        /* set_brake / set_free / get_current 留 NULL：
+         * 刹车和卸力都退化为 set_speed(0)，靠 VESC 斜坡停车 */
+        hw.drive[i].ctx        = &k_wheel_id[i];
+    }
+    hw.get_us = get_us;
+
+    hw.imu.get_yaw  = sw_imu_get_yaw;
+    hw.imu.is_ready = sw_imu_is_ready;
+
+    hw.remote.read = sw_rc_read;
+    hw.remote.ctx  = chassis;
+
+    return Swerve_Init(chassis, &cfg, &hw);
+}
