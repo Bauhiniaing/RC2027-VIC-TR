@@ -25,11 +25,11 @@ static const key_win_t k_win[] = {
 
 static uint16_t  s_raw = 4095;
 static lcd_key_t s_cand = LCD_KEY_NONE;   /* 正在消抖的候选键 */
-static uint16_t  s_cand_ms;
+static uint32_t  s_cand_tick;             /* 候选键开始出现的时刻 */
 static lcd_key_t s_key = LCD_KEY_NONE;    /* 消抖后的键 */
-static uint32_t  s_hold_ms;               /* 当前键已按住时间 */
+static uint32_t  s_press_tick;            /* 当前键被确认按下的时刻 */
 static uint8_t   s_long_sent;
-static uint32_t  s_repeat_ms;
+static uint32_t  s_repeat_tick;
 
 static lcd_key_evt_t s_fifo[EVT_FIFO_LEN];
 static volatile uint8_t s_head, s_tail;
@@ -56,47 +56,43 @@ void lcd_key_init(void)
     HAL_ADC_Start(&hadc1);   /* 连续转换，之后直接读 DR 拿最新值 */
 }
 
+/* 所有时间都用 HAL_GetTick() 实测，不按调用次数累加：
+ * 主循环被刷屏/打印卡住时调用间隔会远大于 10ms，按次数算会让短按永远凑不够时间 */
 void lcd_key_poll(void)
 {
+    uint32_t now = HAL_GetTick();
     s_raw = (uint16_t)HAL_ADC_GetValue(&hadc1);
     lcd_key_t k = decode(s_raw);
-    if (k == KEY_INVALID) return;          /* 过渡中的中间值：不算数，也不打断消抖计时 */
+    if (k == KEY_INVALID) return;          /* 过渡中的中间值：忽略 */
 
-    /* 消抖：同一个键值连续保持 LCD_KEY_DEBOUNCE_MS 才接受 */
+    /* 消抖：同一个键值持续 LCD_KEY_DEBOUNCE_MS 才接受 */
     if (k != s_cand) {
         s_cand = k;
-        s_cand_ms = 0;
+        s_cand_tick = now;
         return;
     }
-    if (s_cand_ms < LCD_KEY_DEBOUNCE_MS) {
-        s_cand_ms += LCD_KEY_POLL_MS;
-        if (s_cand_ms < LCD_KEY_DEBOUNCE_MS) return;
-    }
+    if (now - s_cand_tick < LCD_KEY_DEBOUNCE_MS) return;
 
     if (k != s_key) {
-        /* 只有"按住 → 完全松开"才算一次短按；从一个键直接变成另一个键（误判/滑动）不出事件 */
-        if (s_key != LCD_KEY_NONE && k == LCD_KEY_NONE && !s_long_sent && s_hold_ms >= LCD_KEY_MIN_PRESS_MS)
+        /* 只有"按住 → 完全松开"才算一次短按 */
+        if (s_key != LCD_KEY_NONE && k == LCD_KEY_NONE && !s_long_sent)
             push_evt(s_key, LCD_KEY_CLICK);
         s_key = k;
-        s_hold_ms = 0;
+        s_press_tick = now;
         s_long_sent = 0;
-        s_repeat_ms = 0;
         return;
     }
 
     if (s_key == LCD_KEY_NONE) return;
-    s_hold_ms += LCD_KEY_POLL_MS;
     if (!s_long_sent) {
-        if (s_hold_ms >= LCD_KEY_LONG_MS) {
+        if (now - s_press_tick >= LCD_KEY_LONG_MS) {
             push_evt(s_key, LCD_KEY_LONG);
             s_long_sent = 1;
+            s_repeat_tick = now;
         }
-    } else {
-        s_repeat_ms += LCD_KEY_POLL_MS;
-        if (s_repeat_ms >= LCD_KEY_REPEAT_MS) {
-            s_repeat_ms = 0;
-            push_evt(s_key, LCD_KEY_REPEAT);
-        }
+    } else if (now - s_repeat_tick >= LCD_KEY_REPEAT_MS) {
+        s_repeat_tick = now;
+        push_evt(s_key, LCD_KEY_REPEAT);
     }
 }
 

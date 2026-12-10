@@ -40,9 +40,8 @@ typedef struct {
     lcd_key_evt_type_t type;
 } lcd_key_evt_t;
 
-#define LCD_KEY_POLL_MS     10     /* lcd_key_poll() 的调用周期 */
+#define LCD_KEY_POLL_MS     10     /* lcd_key_poll() 建议调用周期（时间按实际 tick 算，晚调也不影响判定） */
 #define LCD_KEY_DEBOUNCE_MS 50     /* 键值连续稳定这么久才算数，还嫌灵敏就加大 */
-#define LCD_KEY_MIN_PRESS_MS 40    /* 消抖后至少再按住这么久，松手才算一次短按 */
 #define LCD_KEY_LONG_MS     1000    /* 长按判定时间 */
 #define LCD_KEY_REPEAT_MS   150    /* 长按连发间隔 */
 

@@ -20,6 +20,8 @@
 #include "unitree_motor.h"
 #include "steer_home.h"
 #include "arm.h"
+#include "app_chassis.h"
+#include "vesc.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -236,7 +238,11 @@ static void page_summary(uint32_t now)
     else
         row(8, arm_color(), "ARM    %s", arm_state_name());
 
-    row(9, C_TXT, "");
+    {
+        char d[24];
+        int lv = app_swerve_diag(d, sizeof(d));
+        row(9, lv == 0 ? C_OK : lv == 1 ? C_WARN : C_BAD, "CHASS  %s", d);
+    }
     row(10, C_DIM, "press ^ v < > for detail pages");
     row(11, C_DIM, "lcd key: %-5s adc %4u", lcd_key_name(lcd_key_now()), lcd_key_raw());
 }
@@ -367,21 +373,37 @@ static void page_mech(uint32_t now)
         row(3, C_DIM, "");
     }
 
-    row(4, C_TXT, "");
+    /* 底盘：一句话诊断 + 显示轮舵角 + VESC 驱动 set/fb
+     *   WAIT HOME / NO 3508 w1 / NO VESC FB w1 / SW1=x need 2 / RC LOST / RUN ROBOT / FAULT fXX */
+    {
+        char d[24];
+        int lv = app_swerve_diag(d, sizeof(d));
+        row(4, lv == 0 ? C_OK : lv == 1 ? C_WARN : C_BAD, "CHASS  %s", d);
+        float tg, ms;
+        app_swerve_wheel_deg(&tg, &ms);
+        row(5, hs == HOME_DONE ? CYAN : C_DIM, "  wheel tgt %+6.1f  meas %+6.1f", tg, ms);
+        float fb;
+        uint8_t vi = (uint8_t)VESC_U10_2;
+        if (vesc_get_erpm(vi, &fb))
+            row(6, C_OK, "  V32 set %+7.0f fb %+7.0f", vesc_get_out_erpm(vi), fb);
+        else
+            row(6, C_WARN, "  V32 set %+7.0f fb --", vesc_get_out_erpm(vi));
+    }
 
     /* 机械臂 */
-    row(5, arm_color(), "ARM    %s", arm_state_name());
-    row(6, arm_fault() ? C_BAD : C_DIM, "  fault %s", arm_fault_name(arm_fault()));
     float q1, q2, x, y;
+    if (arm_state() == ARM_FAULT)
+        row(7, C_BAD, "ARM    FAULT %s", arm_fault_name(arm_fault()));
+    else
+        row(7, arm_color(), "ARM    %s  path %s", arm_state_name(), arm_is_done() ? "done" : "moving");
     if (arm_get_joint(&q1, &q2) == 0)
-        row(7, C_TXT, "  J1 %+7.1f  J2 %+7.1f deg", q1, q2);
+        row(8, C_TXT, "  J1 %+7.1f  J2 %+7.1f deg", q1, q2);
     else
-        row(7, C_DIM, "  J1 --      J2 --  (offline)");
+        row(8, C_DIM, "  J1 --      J2 --  (offline)");
     if (arm_get_pos(&x, &y) == 0)
-        row(8, CYAN, "  X  %+7.1f  Y  %+7.1f mm", x, y);
+        row(9, CYAN, "  X  %+7.1f  Y  %+7.1f mm", x, y);
     else
-        row(8, C_DIM, "  X  --      Y  --");
-    row(9, C_TXT, "  path %s", arm_is_done() ? "done" : "moving");
+        row(9, C_DIM, "  X  --      Y  --");
     row(10, C_TXT, "");
     row(11, C_DIM, "RC btn1 = teach point (serial)");
 }

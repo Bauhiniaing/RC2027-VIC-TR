@@ -54,6 +54,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/motor/motor_cfg.c
     User/motor/vesc.c
     User/app/app_main.c
+    User/app/app_p1.c
+    User/app/app_chassis.c
     User/app/vofa.c
     User/app/ui_lcd.c
     User/app/steer_home.c
