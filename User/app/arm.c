@@ -1,0 +1,287 @@
+/**
+ * @file  arm.c
+ * @brief 机械臂: 零点映射、软限位、末端直线插补、摇杆点动、末端固定动作。见 arm.h。
+ */
+#include "arm.h"
+#include "arm_kin.h"
+#include "main.h"
+#include "unitree_motor.h"
+#include "DM_Motor.h"
+#include <math.h>
+#include <stdio.h>
+
+/* ============================ 配置 (TODO: 全部按实物填) ============================ */
+#define ARM_CALIBRATED      0          /* 0 = 还没标定, 只打印不动作; 标定完改 1 */
+
+/* 几何 */
+#define ARM_L1_MM           300.0f     /* TODO 8010 轴 -> 4310 轴 */
+#define ARM_L2_MM           250.0f     /* TODO 4310 轴 -> 末端工作点 */
+#define ARM_ELBOW           (+1)       /* 逆解选肘: +1 = q2 > 0, -1 = q2 < 0。选和参考姿态同号的那个 */
+/* 0 = 4310 装在肘部随大臂转, 测的是相对角 q2;
+ * 1 = 4310 装在底座经带/连杆驱动小臂, 测的是小臂对地角 q1+q2 (此时 ARM_J2_REF_DEG 填对地角) */
+#define ARM_Q2_ABSOLUTE     0
+
+/* 关节 1: 8010 肩 */
+#define ARM_J1_ID           0U
+#define ARM_J1_REF_ROTOR    0.0f       /* TODO 参考姿态时 [ARM-CAL] 打印的 rotor (rad) */
+#define ARM_J1_REF_DEG      0.0f       /* TODO 参考姿态时 q1 (大臂与水平线夹角, 度) */
+#define ARM_J1_DIR          (+1)       /* TODO 电机角增大时 q1 增大 = +1, 否则 -1 */
+
+/* 关节 2: 4310 肘 */
+#define ARM_J2_ID           2U
+#define ARM_J2_REF_MOTOR    0.0f       /* TODO 参考姿态时 [ARM-CAL] 打印的 m2 (度) */
+#define ARM_J2_REF_DEG      0.0f       /* TODO 参考姿态时 q2 (度) */
+#define ARM_J2_DIR          (+1)       /* TODO */
+
+/* 末端 4340 */
+#define ARM_TOOL_ID         1U
+#define ARM_TOOL_SPD        3.0f       /* rad/s */
+
+/* 软限位 (关节角, 度) TODO 按机械干涉填 */
+#define ARM_Q1_MIN_DEG      (-10.0f)
+#define ARM_Q1_MAX_DEG      (120.0f)
+#define ARM_Q2_MIN_DEG      (-150.0f)
+#define ARM_Q2_MAX_DEG      (150.0f)
+
+/* 运动 */
+#define ARM_PERIOD_MS       10U
+#define ARM_LIN_SPD_MM_S    150.0f     /* arm_move_to 末端直线速度 */
+#define ARM_JOINT_MAX_SPD   8.0f       /* 发给电机的限速 rad/s, 要比插补需要的快, 只作保护 */
+#define ARM_REACH_TOL_DEG   1.0f
+#define ARM_BOOT_TOL_DEG    15.0f      /* 上电时 8010 离参考姿态允许偏差 (理论极限 28°) */
+#define ARM_OFFLINE_MS      500U
+/* ================================================================================ */
+
+#define D2R  0.0174532925f
+#define R2D  57.2957795f
+
+static const arm_kin_t s_kin = { ARM_L1_MM, ARM_L2_MM, ARM_ELBOW };
+
+static arm_state_t s_state;
+static arm_fault_t s_fault;
+static float s_cx, s_cy;          /* 当前插补点 (指令) */
+static float s_tx, s_ty;          /* 目标点 */
+static float s_jvx, s_jvy;        /* 点动速度, 非 0 = 点动中 */
+static uint8_t s_jog;
+static uint32_t s_tick, s_offline_since;
+
+/* ---------- 关节角 <-> 电机角 ---------- */
+static float j1_motor(float q1_deg) { return ARM_J1_DIR * (q1_deg - ARM_J1_REF_DEG); }
+static float j2_motor(float q1_deg, float q2_deg)
+{
+#if ARM_Q2_ABSOLUTE
+    float phi = q1_deg + q2_deg;
+#else
+    float phi = q2_deg; (void)q1_deg;
+#endif
+    return ARM_J2_REF_MOTOR + ARM_J2_DIR * (phi - ARM_J2_REF_DEG);
+}
+
+static int online(void)
+{
+    return unitree_is_online(ARM_J1_ID) && DM_Motor_IsOnline(ARM_J2_ID);
+}
+
+int arm_get_joint(float *q1_deg, float *q2_deg)
+{
+    if (!online()) return -1;
+    float q1 = ARM_J1_REF_DEG + ARM_J1_DIR * unitree_angle_deg(ARM_J1_ID);
+    float p  = ARM_J2_REF_DEG + ARM_J2_DIR * (DM_Motor_GetAngle(ARM_J2_ID) - ARM_J2_REF_MOTOR);
+#if ARM_Q2_ABSOLUTE
+    p -= q1;
+#endif
+    *q1_deg = q1;
+    *q2_deg = p;
+    return 0;
+}
+
+int arm_get_pos(float *x_mm, float *y_mm)
+{
+    float q1, q2;
+    if (arm_get_joint(&q1, &q2)) return -1;
+    arm_kin_fk(&s_kin, q1 * D2R, q2 * D2R, x_mm, y_mm);
+    return 0;
+}
+
+static int joint_ok(float q1_deg, float q2_deg)
+{
+    return q1_deg >= ARM_Q1_MIN_DEG && q1_deg <= ARM_Q1_MAX_DEG &&
+           q2_deg >= ARM_Q2_MIN_DEG && q2_deg <= ARM_Q2_MAX_DEG;
+}
+
+/* 点 (x,y) 能不能到: 能就给出关节角(度) */
+static int solve(float x, float y, float *q1_deg, float *q2_deg)
+{
+    float q1, q2;
+    if (arm_kin_ik(&s_kin, x, y, &q1, &q2)) return -1;
+    q1 *= R2D; q2 *= R2D;
+    if (!joint_ok(q1, q2)) return -1;
+    *q1_deg = q1; *q2_deg = q2;
+    return 0;
+}
+
+static void send_joint(float q1_deg, float q2_deg)
+{
+    unitree_set_pos(ARM_J1_ID, j1_motor(q1_deg), ARM_JOINT_MAX_SPD);
+    DM_Motor_SetAngle(ARM_J2_ID, j2_motor(q1_deg, q2_deg), ARM_JOINT_MAX_SPD);
+}
+
+static void fault(arm_fault_t f)
+{
+    s_state = ARM_FAULT;
+    s_fault = f;
+    unitree_off(ARM_J1_ID);
+    printf("[ARM] FAULT %d\r\n", (int)f);
+}
+
+/* ---------- 接口 ---------- */
+void arm_init(void)
+{
+#if ARM_CALIBRATED
+    unitree_set_zero_ref(ARM_J1_ID, ARM_J1_REF_ROTOR);
+    s_state = ARM_WAIT;
+#else
+    s_state = ARM_UNCAL;
+#endif
+    s_fault = ARM_FAULT_NONE;
+}
+
+int arm_move_to(float x, float y)
+{
+    float q1, q2;
+    if (s_state != ARM_READY) return -2;
+    if (solve(x, y, &q1, &q2)) return -1;
+    s_jog = 0;
+    s_tx = x; s_ty = y;
+    return 0;
+}
+
+int arm_move_joint(float q1_deg, float q2_deg)
+{
+    float x, y;
+    if (!joint_ok(q1_deg, q2_deg)) return -1;
+    arm_kin_fk(&s_kin, q1_deg * D2R, q2_deg * D2R, &x, &y);
+    return arm_move_to(x, y);
+}
+
+void arm_jog(float vx, float vy)
+{
+    if (s_state != ARM_READY) return;
+    if (vx == 0.0f && vy == 0.0f) {
+        if (s_jog) { s_tx = s_cx; s_ty = s_cy; s_jog = 0; }   /* 松手就停在原地 */
+        return;
+    }
+    s_jog = 1;
+    s_jvx = vx; s_jvy = vy;
+}
+
+void arm_tool(float deg)
+{
+    DM_Motor_SetAngle(ARM_TOOL_ID, deg, ARM_TOOL_SPD);
+}
+
+void arm_poll(void)
+{
+    uint32_t now = HAL_GetTick();
+    if (now - s_tick < ARM_PERIOD_MS) return;
+    float dt = (now - s_tick) * 0.001f;
+    if (dt > 0.05f) dt = 0.05f;
+    s_tick = now;
+
+    switch (s_state) {
+    case ARM_WAIT: {
+        float q1, q2;
+        if (!online()) break;
+        /* 8010 上电位置检查: 离参考姿态太远说明圈数可能选错了 */
+        if (fabsf(unitree_angle_deg(ARM_J1_ID)) > ARM_BOOT_TOL_DEG) { fault(ARM_FAULT_BOOT_POSE); break; }
+        arm_get_joint(&q1, &q2);
+        if (!joint_ok(q1, q2)) { fault(ARM_FAULT_POSE_LIMIT); break; }
+        /* 从当前位置开始, 目标 = 当前, 不会突跳 */
+        arm_kin_fk(&s_kin, q1 * D2R, q2 * D2R, &s_cx, &s_cy);
+        s_tx = s_cx; s_ty = s_cy;
+        s_jog = 0;
+        send_joint(q1, q2);
+        s_offline_since = 0;
+        s_state = ARM_READY;
+        printf("[ARM] ready at x=%.1f y=%.1f (q1=%.1f q2=%.1f)\r\n", s_cx, s_cy, q1, q2);
+        break;
+    }
+    case ARM_READY: {
+        if (!online()) {
+            if (s_offline_since == 0) s_offline_since = now ? now : 1;
+            else if (now - s_offline_since > ARM_OFFLINE_MS) fault(ARM_FAULT_OFFLINE);
+            break;
+        }
+        s_offline_since = 0;
+
+        float q1, q2;
+        if (s_jog) {
+            /* 点动: 目标点往前推一步; 下一步够不着就不推 */
+            float nx = s_cx + s_jvx * dt, ny = s_cy + s_jvy * dt;
+            if (solve(nx, ny, &q1, &q2) == 0) { s_tx = nx; s_ty = ny; }
+            else                              { s_tx = s_cx; s_ty = s_cy; }
+        }
+        /* 直线插补: 当前点以 ARM_LIN_SPD 向目标点走 */
+        float dx = s_tx - s_cx, dy = s_ty - s_cy;
+        float d = sqrtf(dx * dx + dy * dy);
+        float step = (s_jog ? sqrtf(s_jvx * s_jvx + s_jvy * s_jvy) : ARM_LIN_SPD_MM_S) * dt;
+        float nx = s_tx, ny = s_ty;
+        if (d > step) { nx = s_cx + dx / d * step; ny = s_cy + dy / d * step; }
+
+        if (solve(nx, ny, &q1, &q2) == 0) {
+            s_cx = nx; s_cy = ny;
+        } else {
+            /* 路径中间穿过了不可达/超限区域: 停在原地 */
+            s_tx = s_cx; s_ty = s_cy;
+            solve(s_cx, s_cy, &q1, &q2);
+        }
+        send_joint(q1, q2);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+arm_state_t arm_state(void) { return s_state; }
+arm_fault_t arm_fault(void) { return s_fault; }
+
+const char *arm_state_name(void)
+{
+    static const char *const k[] = { "UNCAL", "WAIT", "READY", "FAULT" };
+    return s_state <= ARM_FAULT ? k[s_state] : "?";
+}
+
+uint8_t arm_is_done(void)
+{
+    if (s_state != ARM_READY || s_jog) return 0;
+    if (s_cx != s_tx || s_cy != s_ty) return 0;
+    return unitree_is_reached(ARM_J1_ID, ARM_REACH_TOL_DEG) && DM_Motor_IsReached(ARM_J2_ID);
+}
+
+void arm_print(void)
+{
+    const unitree_motor_t *u = unitree_get(ARM_J1_ID);
+    if (s_state == ARM_UNCAL) {
+        printf("[ARM-CAL] 8010 %s rotor %+9.4f m1 %+8.2f | 4310 %s m2 %+8.2f | 4340 %s m %+8.2f\r\n",
+               unitree_is_online(ARM_J1_ID) ? "ON" : "--", u ? u->rotor_pos : 0.0f,
+               unitree_angle_deg(ARM_J1_ID),
+               DM_Motor_IsOnline(ARM_J2_ID) ? "ON" : "--", DM_Motor_GetAngle(ARM_J2_ID),
+               DM_Motor_IsOnline(ARM_TOOL_ID) ? "ON" : "--", DM_Motor_GetAngle(ARM_TOOL_ID));
+        return;
+    }
+    float q1 = 0, q2 = 0, x = 0, y = 0;
+    arm_get_joint(&q1, &q2);
+    arm_get_pos(&x, &y);
+    printf("[ARM] %-5s f%d | q1 %+7.2f q2 %+7.2f | x %+7.1f y %+7.1f | cmd %+7.1f %+7.1f tgt %+7.1f %+7.1f%s\r\n",
+           arm_state_name(), (int)s_fault, q1, q2, x, y, s_cx, s_cy, s_tx, s_ty, arm_is_done() ? " DONE" : "");
+}
+
+void arm_teach(void)
+{
+    float q1, q2, x, y;
+    if (arm_get_joint(&q1, &q2)) { printf("[TEACH] motors offline\r\n"); return; }
+    arm_kin_fk(&s_kin, q1 * D2R, q2 * D2R, &x, &y);
+    printf("[TEACH] { %.2ff, %.2ff },   /* x %.1f y %.1f, tool %.2f */\r\n",
+           q1, q2, x, y, DM_Motor_GetAngle(ARM_TOOL_ID));
+}

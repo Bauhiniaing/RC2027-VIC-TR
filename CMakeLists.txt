@@ -49,12 +49,16 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/bsp/bsp_usb_printf.c
     User/bsp/bsp_crsf.c
     User/bsp/bsp_photo.c
+    User/bsp/bsp_lcd_key.c
     User/motor/dji_motor.c
     User/motor/motor_cfg.c
     User/motor/vesc.c
     User/app/app_main.c
     User/app/vofa.c
+    User/app/ui_lcd.c
     User/app/steer_home.c
+    User/app/arm_kin.c
+    User/app/arm.c
     User/control/pid.c
     User/control/motor_ctrl.c
     User/lcd/lcd.c

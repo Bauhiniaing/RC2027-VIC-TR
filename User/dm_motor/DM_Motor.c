@@ -15,7 +15,7 @@ static const DM_MotorParam_t dm_param_j4310 = {
     .kp_max = 500.0f, .kd_max = 5.0f, /* MIT 帧 kp/kd 编码范围, 达妙固件固定 0~500 / 0~5, 不能改 */
     .pos_kp = 20.0f, .pos_kd = 1.0f,                   /* 惯量小, kd 不宜大 */
     .pos_spd = 3.0f,                                   /* 约 170 度/s */
-    .spd_kd = 0.8f, .spd_ki = 0.0f, .spd_i_max = 2.0f, /* 积分不超过额定 3 N.m */
+    .spd_kd = 0.8f, .spd_ki = 2.0f, .spd_i_max = 2.0f, /* 积分不超过额定 3 N.m */
     .spd_acc = 20.0f, .spd_limit = 10.0f,
     .reach_tol_deg = 2.0f, .reach_speed = 0.5f, .reach_spd_tol = 0.5f,
 };  
@@ -54,6 +54,9 @@ static const DM_MotorParam_t dm_param_j4340 = {
 #define DM_OFFLINE_MS 300U      /* 掉线判定(ms) */
 #define DM_ENABLE_RETRY_MAX 5U  /* 使能后没确认成功时的重试次数 */
 #define DM_STATE_ENABLED 1U     /* 反馈状态码: 1 = 已使能 */
+/* 1 = 上电时把当前位置设为零点(旧行为); 0 = 不设零, 用电机自己存的绝对位置。
+ * ⚠ 机械臂靠 4310/4340 的输出轴绝对编码器定角度, 必须保持 0, 否则每次上电零点都被覆盖 */
+#define DM_SET_ZERO_ON_BOOT 0
 
 /* 单个电机的内部上下文: 每台电机一份, 互不影响 */
 typedef struct
@@ -472,7 +475,7 @@ static void DM_Motor_PowerManager(DM_Motor_Ctx_t *c)
         if (dt >= DM_STEP_DELAY_MS)
         {
             DM_Motor_WriteReg(id, DM_REG_CTRL_MODE, DM_CTRL_MODE_MIT);
-            if (c->zero_done == 0U)
+            if (DM_SET_ZERO_ON_BOOT && c->zero_done == 0U)
             {
                 DM_Motor_SetZeroPosition(id);
                 c->zero_done = 1U;

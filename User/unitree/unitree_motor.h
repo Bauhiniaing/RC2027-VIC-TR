@@ -89,6 +89,8 @@ typedef struct {
     float    out_Nm;
     float    zero_rotor_pos;
     uint8_t  zero_ok;
+    uint8_t  zero_ref_on;   /* 1 = 用 unitree_set_zero_ref 的参考转子角定零点 (方案 B) */
+    float    zero_ref;      /* 参考姿态时的转子角 rad (原始值, 不含方向) */
     uint32_t rx_tick;       /* 最近一次收到反馈的 ms, 0 = 从没收到 */
     uint32_t rx_cnt, tx_cnt, timeout_cnt, err_cnt;
 } unitree_motor_t;
@@ -111,6 +113,10 @@ void unitree_set_gain(uint8_t id, float kp, float kw);
 void unitree_set_raw(uint8_t id, uint8_t mode, float rotor_T, float rotor_W, float rotor_pos, float kp, float kw);
 void unitree_off(uint8_t id);
 void unitree_reset_zero(uint8_t id);
+/* 方案 B 零点: 转子编码器只有单圈绝对, 断电丢圈数。给出"参考姿态时的转子角"(标定一次),
+ * 上电第一帧自动选最近的那一圈, 使 out_deg = 相对参考姿态的输出轴角度。
+ * 前提: 上电时离参考姿态 < ±28°(输出轴, = 半圈转子 / 6.33)。 */
+void unitree_set_zero_ref(uint8_t id, float ref_rotor_rad);
 
 uint8_t  unitree_is_online(uint8_t id);
 float    unitree_angle_deg(uint8_t id);

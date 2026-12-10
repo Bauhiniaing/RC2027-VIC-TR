@@ -1,0 +1,435 @@
+/**
+ * @file  ui_lcd.c
+ * @brief 屏幕多页面显示（见 ui_lcd.h）
+ *
+ * 刷新方式：每行固定宽度、末尾补空格覆盖旧字，不清屏，避免闪烁；只有换页时整屏清一次。
+ * 加新内容：在对应的 page_xxx() 里用 row(行号, 颜色, "格式", ...) 写一行即可，行号 0~11。
+ */
+#include "ui_lcd.h"
+#include "main.h"
+#include "lcd.h"
+#include "bsp_lcd_key.h"
+#include "bsp_fdcan.h"
+#include "bsp_crsf.h"
+#include "bsp_imu.h"
+#include "bsp_photo.h"
+#include "dji_motor.h"
+#include "motor_cfg.h"
+#include "motor_ctrl.h"
+#include "DM_Motor.h"
+#include "unitree_motor.h"
+#include "steer_home.h"
+#include "arm.h"
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+
+#define UI_REFRESH_MS  200   /* 屏幕刷新 5Hz */
+#define UI_FONT        16
+#define UI_X           4     /* 左边距 */
+#define UI_COLS        34    /* 每行字符数：(280 - 4*2) / 8 */
+#define UI_HEAD_Y      0
+#define UI_BODY_Y      20
+#define UI_ROW_H       17
+#define UI_ROWS        12    /* 正文 12 行：y = 20 ~ 223 */
+#define UI_FOOT_Y      224
+
+#define C_OK    GREEN
+#define C_WARN  YELLOW
+#define C_BAD   RED
+#define C_TXT   WHITE
+#define C_DIM   GRAY
+#define C_HEAD_BG DARKBLUE
+
+#define DM_ONLINE_MS 100U    /* 达妙这么久没反馈算离线 */
+#define CAN_IDLE_MS  500U    /* CAN 这么久没收到帧算空闲 */
+
+/* 页面顺序和 lcd_key_t 一一对应：MID=总览 UP=遥控 DOWN=电机 LEFT=传感器 RIGHT=机构 */
+typedef enum { PAGE_SUM = 0, PAGE_RC, PAGE_MOTOR, PAGE_SENSOR, PAGE_MECH, PAGE_NUM } ui_page_t;
+
+static const char *const k_title[PAGE_NUM] = { "SUMMARY", "RC", "MOTOR", "SENSOR", "MECH" };
+static const char *const k_tab[PAGE_NUM]   = { "*SUM", "^RC", "vMOT", "<SNS", ">MECH" };
+
+static ui_page_t s_page = PAGE_SUM;
+static uint32_t  s_last_key, s_last_draw;
+
+/* ---------------------------------------------------------------- 绘图工具 */
+
+/* 第 i 行正文，自动补空格到整行宽度（覆盖上次更长的内容） */
+static void row(int i, uint16_t fc, const char *fmt, ...)
+{
+    if (i < 0 || i >= UI_ROWS) return;
+    char buf[UI_COLS + 16];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0) n = 0;
+    if (n > UI_COLS) n = UI_COLS;
+    memset(buf + n, ' ', (size_t)(UI_COLS - n));
+    buf[UI_COLS] = '\0';
+    LCD_ShowString(UI_X, (uint16_t)(UI_BODY_Y + i * UI_ROW_H), (const uint8_t *)buf, fc, BLACK, UI_FONT, 0);
+}
+
+static void draw_header(uint32_t now)
+{
+    uint32_t t = now / 1000;
+    char buf[UI_COLS + 16];
+    snprintf(buf, sizeof(buf), "[%s]", k_title[s_page]);
+    int n = (int)strlen(buf);
+    /* 右侧运行时间 */
+    char up[16];
+    snprintf(up, sizeof(up), "%02lu:%02lu:%02lu", (unsigned long)(t / 3600 % 100),
+             (unsigned long)(t / 60 % 60), (unsigned long)(t % 60));
+    int un = (int)strlen(up);
+    memset(buf + n, ' ', (size_t)(UI_COLS - n));
+    memcpy(buf + UI_COLS - un, up, (size_t)un);
+    buf[UI_COLS] = '\0';
+    LCD_ShowString(UI_X, UI_HEAD_Y + 1, (const uint8_t *)buf, WHITE, C_HEAD_BG, UI_FONT, 0);
+}
+
+/* 底部页签：当前页反色 */
+static void draw_footer(void)
+{
+    uint16_t x = UI_X;
+    for (int p = 0; p < PAGE_NUM; p++) {
+        uint8_t cur = (p == (int)s_page);
+        LCD_ShowString(x, UI_FOOT_Y, (const uint8_t *)k_tab[p], cur ? BLACK : C_DIM, cur ? CYAN : BLACK, UI_FONT, 0);
+        x += (uint16_t)(strlen(k_tab[p]) * 8 + 8);
+    }
+}
+
+static void draw_frame(void)
+{
+    LCD_Fill(0, 0, LCD_W, LCD_H, BLACK);
+    LCD_Fill(0, 0, LCD_W, 18, C_HEAD_BG);
+    draw_footer();
+}
+
+/* ---------------------------------------------------------------- 状态汇总小工具 */
+
+static FDCAN_HandleTypeDef *can_handle(int b)
+{
+    return (b == 1) ? &hfdcan1 : (b == 2) ? &hfdcan2 : &hfdcan3;
+}
+
+/* CAN 是否在收帧：rx 计数最近 CAN_IDLE_MS 内涨过 */
+static uint8_t can_active(int b, uint32_t now)
+{
+    static uint32_t last_rx[4], last_chg[4];
+    uint32_t rx = bsp_fdcan_get_stat(can_handle(b))->rx_cnt;
+    if (rx != last_rx[b]) { last_rx[b] = rx; last_chg[b] = now; }
+    return rx != 0 && (now - last_chg[b]) < CAN_IDLE_MS;
+}
+
+static void dji_count(int *online, int *total)
+{
+    *online = 0;
+    *total = dji_motor_count();
+    for (int i = 0; i < *total; i++) *online += dji_motor_is_online(i);
+}
+
+static uint8_t dm_is_online(const DM_Motor_t *d, uint32_t now)
+{
+    return d->rx_tick != 0 && (now - d->rx_tick) < DM_ONLINE_MS;
+}
+
+static void dm_count(uint32_t now, int *online, int *total)
+{
+    *online = *total = 0;
+    for (uint8_t id = DM_Motor_ID_MIN; id <= DM_Motor_ID_MAX; id++) {
+        const DM_Motor_t *d = DM_Motor_GetMotor(id);
+        if (d == NULL) continue;
+        (*total)++;
+        *online += dm_is_online(d, now);
+    }
+}
+
+static void unitree_count(int *online, int *total)
+{
+    *online = *total = 0;
+    for (uint8_t i = 0; i <= UNITREE_ID_MAX; i++) {
+        if (unitree_get(i) == NULL) continue;
+        (*total)++;
+        *online += unitree_is_online(i);
+    }
+}
+
+/* x/y 在线：全在线绿，部分黄，全离线红，没登记灰 */
+static uint16_t count_color(int on, int total)
+{
+    if (total == 0) return C_DIM;
+    return on == total ? C_OK : on ? C_WARN : C_BAD;
+}
+
+static const char *arm_fault_name(arm_fault_t f)
+{
+    switch (f) {
+    case ARM_FAULT_NONE:       return "none";
+    case ARM_FAULT_BOOT_POSE:  return "boot pose";
+    case ARM_FAULT_OFFLINE:    return "motor offline";
+    case ARM_FAULT_POSE_LIMIT: return "joint limit";
+    default:                   return "?";
+    }
+}
+
+static uint16_t arm_color(void)
+{
+    switch (arm_state()) {
+    case ARM_READY: return C_OK;
+    case ARM_FAULT: return C_BAD;
+    default:        return C_WARN;
+    }
+}
+
+static uint16_t steer_color(void)
+{
+    steer_home_state_t s = steer_home_state();
+    return s == HOME_DONE ? C_OK : s == HOME_FAIL ? C_BAD : C_WARN;
+}
+
+/* ---------------------------------------------------------------- 中键：总览 */
+static void page_summary(uint32_t now)
+{
+    int on, tot;
+
+    if (crsf_is_connected())
+        row(0, C_OK, "RC     OK   LQ %3u%%  -%udBm", crsf_get_link()->up_lq, crsf_get_link()->up_rssi1);
+    else
+        row(0, C_BAD, "RC     LOST");
+
+    /* CAN：ok = 正在收帧，-- = 没帧，BO = 出现过 bus-off */
+    char cs[3][4];
+    uint16_t cc = C_OK;
+    for (int b = 1; b <= 3; b++) {
+        const bsp_fdcan_stat_t *s = bsp_fdcan_get_stat(can_handle(b));
+        if (s->bus_off_cnt) { strcpy(cs[b - 1], "BO"); cc = C_BAD; }
+        else if (can_active(b, now)) strcpy(cs[b - 1], "ok");
+        else { strcpy(cs[b - 1], "--"); if (cc == C_OK) cc = C_WARN; }
+    }
+    row(1, cc, "CAN    1:%s  2:%s  3:%s", cs[0], cs[1], cs[2]);
+
+    dji_count(&on, &tot);
+    row(2, count_color(on, tot), "DJI    %d/%d online", on, tot);
+    dm_count(now, &on, &tot);
+    row(3, count_color(on, tot), "DM     %d/%d online", on, tot);
+    unitree_count(&on, &tot);
+    row(4, count_color(on, tot), "8010   %d/%d online", on, tot);
+
+    if (imu_is_online())
+        row(5, C_OK, "IMU    OK   Y %+7.1f", imu_yaw_deg());
+    else
+        row(5, C_BAD, "IMU    LOST");
+
+    uint8_t pe = photo_exti()->state, pp = photo_poll()->state;
+    row(6, (pe || pp) ? C_WARN : C_TXT, "PHOTO  E13:%d  E9:%d", pe, pp);
+
+    if (steer_home_state() == HOME_DONE)
+        row(7, C_OK, "STEER  DONE %+7.1f", steer_get_angle());
+    else if (steer_home_state() == HOME_FAIL)
+        row(7, C_BAD, "STEER  FAIL %u", steer_home_fail_code());
+    else
+        row(7, C_WARN, "STEER  %s", steer_home_state_name());
+
+    if (arm_state() == ARM_FAULT)
+        row(8, C_BAD, "ARM    FAULT %s", arm_fault_name(arm_fault()));
+    else
+        row(8, arm_color(), "ARM    %s", arm_state_name());
+
+    row(9, C_TXT, "");
+    row(10, C_DIM, "press ^ v < > for detail pages");
+    row(11, C_DIM, "lcd key: %-5s adc %4u", lcd_key_name(lcd_key_now()), lcd_key_raw());
+}
+
+/* ---------------------------------------------------------------- 上键：遥控器 */
+static void page_rc(uint32_t now)
+{
+    (void)now;
+    const crsf_link_t *lk = crsf_get_link();
+    const crsf_stat_t *st = crsf_get_stat();
+    uint8_t ok = (uint8_t)crsf_is_connected();
+
+    row(0, ok ? C_OK : C_BAD, "Link   %s", ok ? "CONNECTED" : "LOST (failsafe)");
+    row(1, ok ? C_TXT : C_DIM, "Up     LQ %3u%%  -%3udBm  SNR %+d", lk->up_lq, lk->up_rssi1, lk->up_snr);
+    row(2, ok ? C_TXT : C_DIM, "Down   LQ %3u%%  -%3udBm", lk->down_lq, lk->down_rssi);
+    row(3, st->crc_err ? C_WARN : C_TXT, "rx %-8lu ok %-7lu crc %lu",
+        (unsigned long)st->rx_bytes, (unsigned long)st->frames_ok, (unsigned long)st->crc_err);
+    row(4, C_TXT, "CH1-4  %4u %4u %4u %4u", crsf_get_us(0), crsf_get_us(1), crsf_get_us(2), crsf_get_us(3));
+    row(5, C_TXT, "CH5-8  %4u %4u %4u %4u", crsf_get_us(4), crsf_get_us(5), crsf_get_us(6), crsf_get_us(7));
+
+    /* 换算后的摇杆：前推、右推都应该是正数 */
+    rc_sticks_t sk = crsf_get_sticks();
+    row(6, CYAN, "L stick  x %+5.2f  y %+5.2f", sk.lx, sk.ly);
+    row(7, CYAN, "R stick  x %+5.2f  y %+5.2f", sk.rx, sk.ry);
+    row(8, C_TXT, "SW1 %d   SW2 %d", crsf_get_sw1(), crsf_get_sw2());
+    row(9, C_TXT, "KEY 1-6  %d %d %d %d %d %d",
+        crsf_get_button(1), crsf_get_button(2), crsf_get_button(3),
+        crsf_get_button(4), crsf_get_button(5), crsf_get_button(6));
+    row(10, C_TXT, "");
+    row(11, C_DIM, "uart err %lu", (unsigned long)st->uart_err);
+}
+
+/* ---------------------------------------------------------------- 下键：电机 */
+static void page_motor(uint32_t now)
+{
+    int r = 0;
+
+    for (int b = 1; b <= 3; b++) {
+        const bsp_fdcan_stat_t *s = bsp_fdcan_get_stat(can_handle(b));
+        row(r++, s->bus_off_cnt ? C_BAD : can_active(b, now) ? C_OK : C_DIM,
+            "CAN%d rx%-8lu tx%-8lu bo%lu", b,
+            (unsigned long)s->rx_cnt, (unsigned long)s->tx_cnt, (unsigned long)s->bus_off_cnt);
+    }
+
+    /* 大疆：只列在线的或正在控制的 */
+    for (int i = 0; i < dji_motor_count() && r < UI_ROWS; i++) {
+        uint8_t on = dji_motor_is_online(i);
+        if (!on && motor_ctrl_mode(i) == MOTOR_MODE_OFF) continue;
+        const dji_motor_t *m = dji_motor_get(i);
+        row(r++, on ? C_OK : C_BAD, "%-8.8s %s %8.1fd %6.1frpm",
+            dji_motor_cfg(i)->name, on ? "ON" : "--", m->out_angle_deg, m->out_speed_rpm);
+    }
+
+    /* 达妙：pwr 状态 + 角度 + 速度 */
+    static const char *const k_pwr[] = { "PROBE", "CLR", "ZERO", "EN", "RUN" };
+    for (uint8_t id = DM_Motor_ID_MIN; id <= DM_Motor_ID_MAX && r < UI_ROWS; id++) {
+        const DM_Motor_t *d = DM_Motor_GetMotor(id);
+        if (d == NULL) continue;
+        uint8_t on = dm_is_online(d, now);
+        row(r++, !on ? C_BAD : d->power_state == DM_Motor_PWR_RUN ? C_OK : C_WARN,
+            "DM%-2u %-4s %-5s %7.1fd %5.2fr/s", d->id, d->type == DM_J4310 ? "4310" : "4340",
+            d->power_state <= DM_Motor_PWR_RUN ? k_pwr[d->power_state] : "?",
+            d->position * 57.2957795f, d->speed);
+    }
+
+    /* 宇树 8010：角度 + 温度 + 错误码 */
+    for (uint8_t i = 0; i <= UNITREE_ID_MAX && r < UI_ROWS; i++) {
+        const unitree_motor_t *u = unitree_get(i);
+        if (u == NULL) continue;
+        uint8_t on = unitree_is_online(i);
+        row(r++, !on ? C_BAD : u->merror ? C_WARN : C_OK, "%-6.6s %s %8.1fd T%-3d e%u",
+            unitree_cfg(i)->name, on ? "ON" : "--", u->out_deg, u->temp, u->merror);
+    }
+
+    while (r < UI_ROWS) row(r++, C_TXT, "");
+}
+
+/* ---------------------------------------------------------------- 左键：传感器 */
+static void page_sensor(uint32_t now)
+{
+    (void)now;
+    const imu_stat_t *is = imu_get_stat();
+    uint8_t ok = (uint8_t)imu_is_online();
+
+    row(0, ok ? C_OK : C_BAD, "IMU    %s", ok ? "ONLINE" : "LOST");
+    row(1, ok ? C_TXT : C_DIM, "  Roll  %+8.2f deg", imu_roll_deg());
+    row(2, ok ? C_TXT : C_DIM, "  Pitch %+8.2f deg", imu_pitch_deg());
+    row(3, ok ? C_TXT : C_DIM, "  Yaw   %+8.2f deg", imu_yaw_deg());
+    row(4, (is->crc_err || is->uart_err) ? C_WARN : C_DIM, "  fr %-8lu crc %-5lu err %lu",
+        (unsigned long)is->frames, (unsigned long)is->crc_err, (unsigned long)is->uart_err);
+    row(5, C_DIM, "  bytes %-9lu drop %lu", (unsigned long)is->bytes, (unsigned long)is->dropped);
+
+    /* 光电：挡住时黄色。hit 比 edge 少很多 = 有抖动 */
+    const photo_t *pe = photo_exti(), *pp = photo_poll();
+    row(6, pe->state ? C_WARN : C_TXT, "PE13 exti  %s", pe->state ? "BLOCKED" : "clear");
+    row(7, C_DIM, "  hit %-6lu edge %lu", (unsigned long)pe->hits, (unsigned long)pe->edges);
+    row(8, pp->state ? C_WARN : C_TXT, "PE9  poll  %s", pp->state ? "BLOCKED" : "clear");
+    row(9, C_DIM, "  hit %lu", (unsigned long)pp->hits);
+
+    row(10, C_TXT, "");
+    row(11, lcd_key_now() ? C_WARN : C_DIM, "LCD key %-5s  adc %4u", lcd_key_name(lcd_key_now()), lcd_key_raw());
+}
+
+/* ---------------------------------------------------------------- 右键：机构 */
+static void page_mech(uint32_t now)
+{
+    (void)now;
+    /* 舵向回正 */
+    steer_home_state_t hs = steer_home_state();
+    if (hs == HOME_FAIL) {
+        static const char *const k_fail[] = { "?", "motor offline", "no photo", "return timeout" };
+        uint8_t c = steer_home_fail_code();
+        row(0, C_BAD, "STEER  FAIL %u %s", c, c <= 3 ? k_fail[c] : "?");
+    } else {
+        row(0, steer_color(), "STEER  %s", steer_home_state_name());
+    }
+    row(1, hs == HOME_DONE ? C_TXT : C_DIM, "  angle %+8.2f deg", steer_get_angle());
+
+    const steer_test_t *t = steer_test_get();
+    if (t->runs == 0)
+        row(2, C_DIM, "  360 test: not run");
+    else
+        row(2, t->busy ? C_WARN : C_TXT, "  360 test #%lu %s", (unsigned long)t->runs, t->busy ? "running" : "done");
+    if (t->runs && !t->busy) {
+        if (t->hit) row(3, CYAN, "  photo %+6.2f  stop %+6.2f", t->err_photo, t->err_stop);
+        else        row(3, C_BAD, "  photo --      stop %+6.2f", t->err_stop);
+    } else {
+        row(3, C_DIM, "");
+    }
+
+    row(4, C_TXT, "");
+
+    /* 机械臂 */
+    row(5, arm_color(), "ARM    %s", arm_state_name());
+    row(6, arm_fault() ? C_BAD : C_DIM, "  fault %s", arm_fault_name(arm_fault()));
+    float q1, q2, x, y;
+    if (arm_get_joint(&q1, &q2) == 0)
+        row(7, C_TXT, "  J1 %+7.1f  J2 %+7.1f deg", q1, q2);
+    else
+        row(7, C_DIM, "  J1 --      J2 --  (offline)");
+    if (arm_get_pos(&x, &y) == 0)
+        row(8, CYAN, "  X  %+7.1f  Y  %+7.1f mm", x, y);
+    else
+        row(8, C_DIM, "  X  --      Y  --");
+    row(9, C_TXT, "  path %s", arm_is_done() ? "done" : "moving");
+    row(10, C_TXT, "");
+    row(11, C_DIM, "RC btn1 = teach point (serial)");
+}
+
+/* ---------------------------------------------------------------- 入口 */
+
+static void draw_page(uint32_t now)
+{
+    draw_header(now);
+    switch (s_page) {
+    case PAGE_SUM:    page_summary(now); break;
+    case PAGE_RC:     page_rc(now);      break;
+    case PAGE_MOTOR:  page_motor(now);   break;
+    case PAGE_SENSOR: page_sensor(now);  break;
+    case PAGE_MECH:   page_mech(now);    break;
+    default: break;
+    }
+}
+
+static void set_page(ui_page_t p, uint32_t now)
+{
+    if (p == s_page) return;
+    s_page = p;
+    draw_frame();
+    draw_page(now);
+    s_last_draw = now;
+}
+
+void ui_init(void)
+{
+    s_page = PAGE_SUM;
+    draw_frame();
+}
+
+void ui_poll(uint32_t now)
+{
+    if (now - s_last_key >= LCD_KEY_POLL_MS) {
+        s_last_key = now;
+        lcd_key_poll();
+        lcd_key_evt_t e;
+        while (lcd_key_get_event(&e)) {
+            /* 只认短按（松手时）切页；长按、连发留给以后调参用 */
+            if (e.type == LCD_KEY_CLICK && e.key > LCD_KEY_NONE && e.key < LCD_KEY_NUM)
+                set_page((ui_page_t)(e.key - LCD_KEY_MID), now);
+        }
+    }
+    if (now - s_last_draw >= UI_REFRESH_MS) {
+        s_last_draw = now;
+        draw_page(now);
+    }
+}

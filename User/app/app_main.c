@@ -19,16 +19,19 @@
 #include "DM_Motor.h"
 #include "vesc.h"
 #include "bsp_photo.h"
+#include "bsp_lcd_key.h"
+#include "ui_lcd.h"
 #include "steer_home.h"
+#include "arm.h"
 #include "unitree_motor.h"
 #include <stdio.h>
+#include <math.h>
 
 #define PRINT_PERIOD_MS 500  /* 打印 2Hz */
-#define LCD_PERIOD_MS   200  /* 屏幕刷新 5Hz */
 #define TLM_PERIOD_MS   500  /* 回传遥控器 2Hz */
 
 /* 1 = 用 VOFA+ 看波形调参（串口发二进制波形，状态表不再打印）；0 = 串口打印状态表 */
-#define USE_VOFA        1
+#define USE_VOFA        0   /* 0 = 串口每 500ms 打印电机状态文本；1 = VOFA+ 波形 */
 #define VOFA_MOTOR      MOTOR_M3508_1  /* 开机默认看哪个电机，VOFA+ 里发 m=<下标> 可以换 */
 
 extern TIM_HandleTypeDef htim6;  /* CubeMX 生成在 main.c，1kHz 控制定时器 */
@@ -40,13 +43,36 @@ static volatile uint8_t s_ready;  /* 初始化完成前中断里不做控制 */
  * 1 = 上电后 ID 为 UNITREE_TEST_ID 的电机以输出轴 UNITREE_TEST_SPD 匀速转；0 = 关
  * 这个 ID 必须在 unitree_motor.c 的登记表里，否则无效。
  * 收到第一帧反馈之前驱动只发卸力帧，所以电机一连上就开始转。⚠ 先架空！测完改回 0 */
-#define UNITREE_TEST_ENABLE  1
+#define UNITREE_TEST_ENABLE  0
 #define UNITREE_TEST_ID      0      /* 测哪个 ID 的电机 */
 #define UNITREE_TEST_SPD     2.0f   /* 输出轴 rad/s（约 19 rpm），负数反转 */
 
+/* ---------------- 达妙上电自转测试（查接线用） ----------------
+ * 1 = 上电后 ID1(4340) 和 ID2(4310) 以 DM_TEST_SPD 匀速转；0 = 关
+ * 电机使能完成（进入 RUN）后才会真正转。⚠ 先架空！测完改回 0 */
+#define DM_TEST_ENABLE       0
+#define DM_TEST_SPD          2.0f   /* 输出轴 rad/s，负数反转 */
+
+/* ---------------- 角度环测试：8010 ID0 + 4340 ID1 + 4310 ID2 ----------------
+ * 1 = 三台电机在 0° 和 ANGLE_TEST_DEG 之间来回转，每 ANGLE_TEST_PERIOD_MS 换一次目标；
+ *     开了它，上面两个速度测试自动不生效。0 = 关
+ * 0° = 上电位置。每次换目标前打印一行：各电机误差和是否到位。⚠ 先架空！测完改回 0 */
+#define ANGLE_TEST_ENABLE    0
+
+/* ---------------- 机械臂 (见 arm.h) ----------------
+ * 1 = 启用：串口每 500ms 打印一行 [ARM]/[ARM-CAL]（代替电机状态表）；
+ *     右摇杆点动末端（右推 = x 前伸，前推 = y 上升），按键 1 打印一行示教点位 [TEACH]。
+ * arm.c 里 ARM_CALIBRATED = 0 时臂不会动，只打印标定数据。⚠ 第一次动先在空旷处、速度调小 */
+#define ARM_ENABLE           1
+#define ARM_JOG_MAX_MM_S     80.0f   /* 摇杆推满时末端速度 */
+#define ARM_JOG_DEADBAND     0.08f
+#define ANGLE_TEST_DEG       90.0f  /* 输出轴 度 */
+#define ANGLE_TEST_SPD       2.0f   /* 转动速度 rad/s (输出轴) */
+#define ANGLE_TEST_PERIOD_MS 3000U
+
 static void test_start(void)
 {
-#if UNITREE_TEST_ENABLE
+#if UNITREE_TEST_ENABLE && !ANGLE_TEST_ENABLE
     unitree_set_speed(UNITREE_TEST_ID, UNITREE_TEST_SPD);
 #endif
     /* 2006 ID1 接 CAN2：输出轴转到 90°，限速 30 rpm。⚠ 板子要接电池供电，只插 USB 时 CAN 发不出去 */
@@ -75,6 +101,19 @@ static void rc_test(void)
     rc_sticks_t sk = crsf_get_sticks();  /* 前推为正，-1 ~ +1，失控全 0 */
 
     vesc_set_erpm(sk.ly * RC_U10_MAX_ERPM);
+
+#if ARM_ENABLE
+    /* 右摇杆点动机械臂末端；失控时摇杆全 0 → 停 */
+    float vx = fabsf(sk.rx) > ARM_JOG_DEADBAND ? sk.rx * ARM_JOG_MAX_MM_S : 0.0f;
+    float vy = fabsf(sk.ry) > ARM_JOG_DEADBAND ? sk.ry * ARM_JOG_MAX_MM_S : 0.0f;
+    arm_jog(vx, vy);
+
+    /* 按键 1 按下沿：打印示教点 */
+    static int last_k1;
+    int k1 = crsf_get_button(1);
+    if (k1 && !last_k1) arm_teach();
+    last_k1 = k1;
+#endif
 }
 
 __attribute__((unused)) static void print_motors(void)
@@ -145,87 +184,6 @@ __attribute__((unused)) static void print_motors(void)
 }
 
 /* 屏幕：开机画一次固定内容 */
-static void lcd_draw_static(void)
-{
-    LCD_Fill(0, 0, LCD_W, LCD_H, BLACK);
-}
-
-/* 屏幕：周期刷新的内容（只重画数字，不清屏，避免闪烁） */
-static void lcd_draw_status(void)
-{
-    uint32_t t = HAL_GetTick() / 1000;
-    LCD_Printf(4, 4, WHITE, BLACK, 16, "up %02lu:%02lu:%02lu",
-               (unsigned long)(t / 3600), (unsigned long)(t / 60 % 60), (unsigned long)(t % 60));
-
-    for (int b = 1; b <= 3; b++) {
-        FDCAN_HandleTypeDef *h = (b == 1) ? &hfdcan1 : (b == 2) ? &hfdcan2 : &hfdcan3;
-        const bsp_fdcan_stat_t *s = bsp_fdcan_get_stat(h);
-        LCD_Printf(4, 6 + b * 20, s->bus_off_cnt ? RED : GREEN, BLACK, 16,
-                   "CAN%d rx%-8lu tx%-8lu", b, (unsigned long)s->rx_cnt, (unsigned long)s->tx_cnt);
-    }
-
-    int online = 0;
-    for (int i = 0; i < dji_motor_count(); i++) online += dji_motor_is_online(i);
-    LCD_Printf(4, 90, online ? GREEN : YELLOW, BLACK, 24, "motor %2d/%-2d", online, dji_motor_count());
-
-    /* 遥控器：连上显示绿色 + 上行链路质量 + 前 4 路通道(us)；失控显示红色 */
-    const crsf_link_t *lk = crsf_get_link();
-    const crsf_stat_t *st = crsf_get_stat();
-    if (crsf_is_connected()) {
-        LCD_Printf(4, 120, GREEN, BLACK, 16, "RC OK  LQ%3u%% -%3udBm   ", lk->up_lq, lk->up_rssi1);
-    } else {
-        LCD_Printf(4, 120, RED, BLACK, 16, "RC LOST rx%-8lu crc%-5lu",
-                   (unsigned long)st->rx_bytes, (unsigned long)st->crc_err);
-    }
-    LCD_Printf(4, 140, WHITE, BLACK, 16, "%4u %4u %4u %4u",
-               crsf_get_us(0), crsf_get_us(1), crsf_get_us(2), crsf_get_us(3));
-    /* 舵向回正状态（通道行右边空白处）：WAIT/LEAVE/SEEK/RET/DONE，失败显示 FAIL+代码 */
-    if (steer_home_state() == HOME_FAIL)
-        LCD_Printf(164, 140, RED, BLACK, 16, "HM FAIL%u   ", steer_home_fail_code());
-    else if (steer_home_state() == HOME_DONE && steer_test_get()->runs > 0 && !steer_test_get()->busy) {
-        /* 360° 测试结果：P = 光电两次触发间的误差，S = 停止误差，单位 °；P-- = 这圈光电没触发 */
-        const steer_test_t *t = steer_test_get();
-        if (t->hit)
-            LCD_Printf(164, 140, CYAN, BLACK, 16, "P%+5.2f S%+5.2f", t->err_photo, t->err_stop);
-        else
-            LCD_Printf(164, 140, RED, BLACK, 16, "P --   S%+5.2f", t->err_stop);
-    } else if (steer_home_state() == HOME_DONE)
-        LCD_Printf(164, 140, GREEN, BLACK, 16, "HM %+6.1f     ", steer_get_angle());
-    else
-        LCD_Printf(164, 140, YELLOW, BLACK, 16, "HM %-5s    ", steer_home_state_name());
-    /* 换算后的摇杆：前推、右推都应该是正数，用来核对方向 */
-    rc_sticks_t sk = crsf_get_sticks();
-    LCD_Printf(4, 160, CYAN, BLACK, 16, "L%+5.2f %+5.2f R%+5.2f %+5.2f ", sk.lx, sk.ly, sk.rx, sk.ry);
-    /* 拨杆档位(0/1/2) + 6 个按键(1 = 按下)，用来核对新遥控器 */
-    LCD_Printf(4, 174, CYAN, BLACK, 16, "SW %d %d  KEY %d%d%d%d%d%d   ",
-               crsf_get_sw1(), crsf_get_sw2(),
-               crsf_get_button(1), crsf_get_button(2), crsf_get_button(3),
-               crsf_get_button(4), crsf_get_button(5), crsf_get_button(6));
-
-    /* 陀螺仪：在线显示 roll/pitch/yaw；离线显示收到的字节数和 CRC 错，用来查接线 */
-    const imu_stat_t *is = imu_get_stat();
-    if (imu_is_online()) {
-        LCD_Printf(4, 190, GREEN, BLACK, 16, "IMU R%+7.1f P%+7.1f        ",
-                   imu_roll_deg(), imu_pitch_deg());
-        LCD_Printf(4, 210, GREEN, BLACK, 16, "    Y%+7.1f fr%-9lu    ",
-                   imu_yaw_deg(), (unsigned long)is->frames);
-    } else {
-        LCD_Printf(4, 190, RED, BLACK, 16, "IMU LOST                   ");
-        LCD_Printf(4, 210, RED, BLACK, 16, "b%-8lu crc%-6lu err%-5lu ",
-                   (unsigned long)is->bytes, (unsigned long)is->crc_err, (unsigned long)is->uart_err);
-    }
-
-    /* 光电对比（挡住时变黄）：
-     *   E13 中断：第 2 个数=当前是否挡住  hit=有效触发次数  edge=中断总次数（比 hit 多 = 有抖动）
-     *   E9  轮询：第 2 个数=消抖后状态    hit=遮挡次数 */
-    /* 屏幕是 280x240 横屏，下面没地方了，放在第一行和 motor 行的右边空白处；次数只显示后 3 位 */
-    const photo_t *pe = photo_exti(), *pp = photo_poll();
-    LCD_Printf(104, 4, pe->state ? YELLOW : WHITE, BLACK, 16, "E13 %d h%-3lu e%-3lu",
-               pe->state, (unsigned long)(pe->hits % 1000), (unsigned long)(pe->edges % 1000));
-    LCD_Printf(148, 94, pp->state ? YELLOW : WHITE, BLACK, 16, "E9  %d h%-3lu",
-               pp->state, (unsigned long)(pp->hits % 1000));
-}
-
 void app_init(void)
 {
     crsf_init();      /* ELRS 接收机：UART7 PE7/PE8 */
@@ -235,9 +193,13 @@ void app_init(void)
     int err = dji_motor_init();
     motor_ctrl_init();
     unitree_init();   /* 宇树 8010：板载 485 USART2 / USART3，见 unitree_motor.h */
+#if ARM_ENABLE
+    arm_init();       /* 机械臂：8010 方案 B 零点，必须在 unitree_init() 之后 */
+#endif
 
     LCD_Init();
-    lcd_draw_static();
+    lcd_key_init();   /* 屏幕五向键：PA5 ADC1_INP19，ADC 由 CubeMX 初始化 */
+    ui_init();        /* 多页面显示，五向键切页，见 ui_lcd.h */
 
     HAL_Delay(1500);  /* 等电脑把 USB 串口枚举好，不然开机信息看不到 */
     printf("\r\nH7_TR boot, SYSCLK=%lu MHz\r\n", (unsigned long)(HAL_RCC_GetSysClockFreq() / 1000000));
@@ -279,9 +241,42 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 
 void app_loop(void)
 {
-    static uint32_t last_print, last_lcd, last_tlm, last_rc;
+    static uint32_t last_print, last_tlm, last_rc;
     uint32_t now = HAL_GetTick();
+    ui_poll(now);     /* 屏幕按键 + 页面刷新 */
+#if ANGLE_TEST_ENABLE
+    {
+        /* 每圈都设一次目标(目标不变时只是查表); 原因同下面达妙速度测试 */
+        static uint32_t sw_tick;
+        static uint8_t  at_far;
+        if (now - sw_tick >= ANGLE_TEST_PERIOD_MS) {
+            float tgt = at_far ? ANGLE_TEST_DEG : 0.0f;
+            if (sw_tick != 0U) {
+                /* 换目标前打印本段结果: 误差(度)、是否到位 */
+                printf("[ANGLE] tgt %.1f | 8010 err %+.2f %s | 4340 err %+.2f %s | 4310 err %+.2f %s\r\n",
+                       tgt,
+                       unitree_angle_deg(0) - tgt, unitree_is_reached(0, 1.0f) ? "OK" : "--",
+                       DM_Motor_GetAngle(1) - tgt, DM_Motor_IsReached(1) ? "OK" : "--",
+                       DM_Motor_GetAngle(2) - tgt, DM_Motor_IsReached(2) ? "OK" : "--");
+            }
+            sw_tick = now ? now : 1U;
+            at_far = !at_far;
+        }
+        float tgt = at_far ? ANGLE_TEST_DEG : 0.0f;
+        unitree_set_pos(0, tgt, ANGLE_TEST_SPD);
+        DM_Motor_SetAngle(1, tgt, ANGLE_TEST_SPD);   /* 4340 */
+        DM_Motor_SetAngle(2, tgt, ANGLE_TEST_SPD);   /* 4310 */
+    }
+#elif DM_TEST_ENABLE
+    /* 不能放在 test_start()：main.c 在 app_init() 之后才调 DM_Motor_AllInit()，会把设定清掉。
+     * 每圈设一次，目标不变时只是查表，开销很小 */
+    DM_Motor_SetSpeed(1, DM_TEST_SPD);   /* 4340 */
+    DM_Motor_SetSpeed(2, DM_TEST_SPD);   /* 4310 */
+#endif
     imu_poll();       /* 串口字节交给解码器，越勤越好 */
+#if ARM_ENABLE
+    arm_poll();       /* 机械臂插补，内部 10ms 一次 */
+#endif
     steer_home_poll();
     /* 360° 精度测试：回正完成后停 1 秒，自动转一圈（只转一次，重新上电再测） */
     {
@@ -308,17 +303,17 @@ void app_loop(void)
         /* 回传给遥控器，先发个模式字符串验证回传链路；有电压采样后可以加 crsf_send_battery() */
         crsf_send_flight_mode(crsf_is_connected() ? "TR RUN" : "TR IDLE");
     }
-    if (now - last_lcd >= LCD_PERIOD_MS) {
-        last_lcd = now;
-        lcd_draw_status();
-    }
 #if USE_VOFA
     (void)last_print;
     vofa_poll();
 #else
     if (now - last_print >= PRINT_PERIOD_MS) {
         last_print = now;
+#if ARM_ENABLE
+        arm_print();
+#else
         print_motors();
+#endif
     }
 #endif
 }

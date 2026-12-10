@@ -21,6 +21,10 @@
 
 #define UNITREE_BAUD             4000000U
 #define UNITREE_DEFAULT_POS_SPD  3.0f    /* 位置模式默认最大速度 (输出轴 rad/s) */
+/* 速度模式积分 (主控算, 作为力矩前馈 T 下发): 消掉纯阻尼(P)留下的稳态误差
+ * KI 单位 输出轴 N.m/(rad/s·s), 0 = 关; I_MAX 是积分力矩限幅 (输出轴 N.m) */
+#define UNITREE_SPD_KI           1.0f
+#define UNITREE_SPD_I_MAX        2.0f
 #define UNITREE_GAP_US           10U     /* 收到反馈后隔多久发下一帧, 给对方 485 释放总线 */
 #define UNITREE_IRQ_PRIO         0U
 
@@ -52,6 +56,7 @@ typedef struct {
     float max_spd;         /* 位置模式最大速度 rad/s */
     float kp, kw;
     float ref_deg;         /* 位置模式斜坡中的目标 */
+    float spd_i;           /* 速度模式积分力矩 (输出轴 N.m) */
     uint8_t ref_reset;     /* 1 = 下个 tick 把斜坡起点设为当前位置 */
     /* 协议量 (转子侧), tick 里算, 中断里打包 */
     uint8_t status;
@@ -152,7 +157,16 @@ static void parse_frame(bus_t *b, const uint8_t *f)
     m->force     = (uint16_t)((f[12] >> 3) | ((f[13] & 0x7F) << 5));
     if (m->merror) m->err_cnt++;
 
-    if (!m->zero_ok) { m->zero_rotor_pos = m->rotor_pos; m->zero_ok = 1; }
+    if (!m->zero_ok) {
+        if (m->zero_ref_on) {
+            /* 选和参考角相差最小的那一圈: 真实转子角 = rotor_pos + k*2π */
+            float k = roundf((m->zero_ref - m->rotor_pos) / TWO_PI);
+            m->zero_rotor_pos = m->zero_ref - k * TWO_PI;
+        } else {
+            m->zero_rotor_pos = m->rotor_pos;
+        }
+        m->zero_ok = 1;
+    }
     m->out_deg   = cfg->dir * (m->rotor_pos - m->zero_rotor_pos) / UNITREE_GEAR_RATIO * RAD2DEG;
     m->out_rad_s = cfg->dir * m->rotor_W / UNITREE_GEAR_RATIO;
     m->out_Nm    = cfg->dir * m->rotor_T * UNITREE_GEAR_RATIO;
@@ -315,7 +329,10 @@ void unitree_tick_1ms(void)
         } else if (mode == UNITREE_MODE_TORQUE) {
             T = d * c->target / r;
         } else if (mode == UNITREE_MODE_SPEED) {
-            W = d * c->target * r;
+            c->spd_i += UNITREE_SPD_KI * (c->target - m->out_rad_s) * 0.001f;
+            c->spd_i  = clampf(c->spd_i, -UNITREE_SPD_I_MAX, UNITREE_SPD_I_MAX);
+            T  = d * c->spd_i / r;
+            W  = d * c->target * r;
             Kw = c->kw;
         } else if (mode == UNITREE_MODE_POS) {
             if (c->ref_reset) { c->ref_deg = m->out_deg; c->ref_reset = 0; }
@@ -332,6 +349,7 @@ void unitree_tick_1ms(void)
         /* 离线时不给力 (位置模式重连时 ref_reset 会把目标拉回当前位置) */
         if (mode != UNITREE_MODE_RAW && m->rx_tick && now - m->rx_tick > UNITREE_OFFLINE_MS) {
             T = W = P = Kp = Kw = 0;
+            c->spd_i = 0;
             c->ref_reset = 1;
         }
 
@@ -356,6 +374,7 @@ static void set_mode(int idx, unitree_mode_t mode)
 {
     if (s_c[idx].mode != mode) {
         if (mode == UNITREE_MODE_POS) s_c[idx].ref_reset = 1;
+        s_c[idx].spd_i = 0;   /* 换模式清积分 */
         const unitree_cfg_t *cfg = &g_unitree_cfg[idx];
         s_c[idx].kp = cfg->pos_kp;
         s_c[idx].kw = (mode == UNITREE_MODE_SPEED) ? cfg->spd_kw : cfg->pos_kw;
@@ -417,6 +436,18 @@ void unitree_reset_zero(uint8_t id)
     int idx = slot(id);
     if (idx < 0) return;
     s_m[idx].zero_ok = 0;          /* 下一帧反馈作为新零点 */
+    s_c[idx].ref_reset = 1;
+}
+
+void unitree_set_zero_ref(uint8_t id, float ref_rotor_rad)
+{
+    int idx = slot(id);
+    if (idx < 0) return;
+    irq_off();
+    s_m[idx].zero_ref    = ref_rotor_rad;
+    s_m[idx].zero_ref_on = 1;
+    s_m[idx].zero_ok     = 0;      /* 下一帧反馈按参考角重新定零点 */
+    irq_on();
     s_c[idx].ref_reset = 1;
 }
 
