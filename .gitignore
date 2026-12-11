@@ -23,7 +23,7 @@ out/
 # ---------- 3. 日志与备份 ----------
 *.log
 *.bak
-*.json
+.vscode/tasks.json
 # ---------- 4. 系统垃圾文件 ----------
 .DS_Store
 Thumbs.db

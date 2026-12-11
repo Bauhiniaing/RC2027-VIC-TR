@@ -11,15 +11,25 @@
 #include <stdio.h>
 
 /* ============================ 配置 (TODO: 全部按实物填) ============================ */
+#ifndef ARM_CALIBRATED
 #define ARM_CALIBRATED      0          /* 0 = 还没标定, 只打印不动作; 标定完改 1 */
+#endif
 
 /* 几何 */
+#ifndef ARM_L1_MM
 #define ARM_L1_MM           300.0f     /* TODO 8010 轴 -> 4310 轴 */
+#endif
+#ifndef ARM_L2_MM
 #define ARM_L2_MM           250.0f     /* TODO 4310 轴 -> 末端工作点 */
+#endif
+#ifndef ARM_ELBOW
 #define ARM_ELBOW           (+1)       /* 逆解选肘: +1 = q2 > 0, -1 = q2 < 0。选和参考姿态同号的那个 */
+#endif
+#ifndef ARM_Q2_ABSOLUTE
 /* 0 = 4310 装在肘部随大臂转, 测的是相对角 q2;
  * 1 = 4310 装在底座经带/连杆驱动小臂, 测的是小臂对地角 q1+q2 (此时 ARM_J2_REF_DEG 填对地角) */
 #define ARM_Q2_ABSOLUTE     0
+#endif
 
 /* 关节 1: 8010 肩 */
 #define ARM_J1_ID           0U
@@ -60,6 +70,7 @@ static const arm_kin_t s_kin = { ARM_L1_MM, ARM_L2_MM, ARM_ELBOW };
 static arm_state_t s_state;
 static arm_fault_t s_fault;
 static float s_cx, s_cy;          /* 当前插补点 (指令) */
+static float s_pq1, s_pq2;        /* 上一次下发的关节角 (度), 用来算关节速度 */
 static float s_tx, s_ty;          /* 目标点 */
 static float s_jvx, s_jvy;        /* 点动速度, 非 0 = 点动中 */
 static uint8_t s_jog;
@@ -113,9 +124,19 @@ static int joint_ok(float q1_deg, float q2_deg)
 static int solve(float x, float y, float *q1_deg, float *q2_deg)
 {
     float q1, q2;
-    if (arm_kin_ik(&s_kin, x, y, &q1, &q2)) return -1;
+    if (arm_kin_ik(&s_kin, x, y, &q1, &q2)) {
+#ifdef ARM_DEBUG
+        printf("[DBG] ik fail x=%.2f y=%.2f\r\n", x, y);
+#endif
+        return -1;
+    }
     q1 *= R2D; q2 *= R2D;
-    if (!joint_ok(q1, q2)) return -1;
+    if (!joint_ok(q1, q2)) {
+#ifdef ARM_DEBUG
+        printf("[DBG] limit x=%.2f y=%.2f q1=%.2f q2=%.2f\r\n", x, y, q1, q2);
+#endif
+        return -1;
+    }
     *q1_deg = q1; *q2_deg = q2;
     return 0;
 }
@@ -201,6 +222,7 @@ void arm_poll(void)
         s_tx = s_cx; s_ty = s_cy;
         s_jog = 0;
         send_joint(q1, q2);
+        s_pq1 = q1; s_pq2 = q2;
         s_offline_since = 0;
         s_state = ARM_READY;
         printf("[ARM] ready at x=%.1f y=%.1f (q1=%.1f q2=%.1f)\r\n", s_cx, s_cy, q1, q2);
@@ -221,15 +243,44 @@ void arm_poll(void)
             if (solve(nx, ny, &q1, &q2) == 0) { s_tx = nx; s_ty = ny; }
             else                              { s_tx = s_cx; s_ty = s_cy; }
         }
-        /* 直线插补: 当前点以 ARM_LIN_SPD 向目标点走 */
-        float dx = s_tx - s_cx, dy = s_ty - s_cy;
-        float d = sqrtf(dx * dx + dy * dy);
-        float step = (s_jog ? sqrtf(s_jvx * s_jvx + s_jvy * s_jvy) : ARM_LIN_SPD_MM_S) * dt;
-        float nx = s_tx, ny = s_ty;
-        if (d > step) { nx = s_cx + dx / d * step; ny = s_cy + dy / d * step; }
+        /* 直线插补: 当前点以 ARM_LIN_SPD 向目标点走。步长按关节速度上限再缩:
+         * 靠近伸直(奇异)时同样的末端位移要转很大角度, 不缩的话电机限速跟不上, 末端会落后于指令 */
+        float base = (s_jog ? sqrtf(s_jvx * s_jvx + s_jvy * s_jvy) : ARM_LIN_SPD_MM_S);
+        float step = base * dt;
+        float nx = s_cx, ny = s_cy;
+        int ok = 1;
+        for (int it = 0; it < 4; it++) {
+            float dx = s_tx - s_cx, dy = s_ty - s_cy;
+            float d = sqrtf(dx * dx + dy * dy);
+            /* 按比例走: 最后一段离目标太近(或步长被缩)时也不会一次跳满到目标 */
+            float frac = (d > 1e-4f) ? step / d : 1.0f;
+            if (frac > 1.0f) frac = 1.0f;
+            nx = s_cx + dx * frac;
+            ny = s_cy + dy * frac;
 
-        if (solve(nx, ny, &q1, &q2) == 0) {
+            if (solve(nx, ny, &q1, &q2)) { ok = 0; break; }   /* 够不着/超限位 */
+
+            /* 这一步需要的关节速度 / 上限 (q 是度, 限速是 rad/s, 要换成度/秒) */
+            float lim_deg = dt * ARM_JOINT_MAX_SPD * R2D;
+            float r1 = fabsf(q1 - s_pq1) / lim_deg;
+            float r2 = fabsf(q2 - s_pq2) / lim_deg;
+            float r = (r1 > r2) ? r1 : r2;
+#ifdef ARM_DEBUG
+            {
+                static int dbg_n;
+                if (dbg_n++ < 60)
+                    printf("[DBG] it=%d d=%.2f step=%.3f frac=%.3f q1=%.3f q2=%.3f pq1=%.3f pq2=%.3f r=%.3f\r\n",
+                           it, d, step, frac, q1, q2, s_pq1, s_pq2, r);
+            }
+#endif
+            /* 容差 1.001: 缩小步长后 r 是渐近趋近 1 的, 严格 <=1 永远判不过 */
+            if (r <= 1.001f) break;
+            step /= r;   /* 超了就缩步长重算 */
+        }
+
+        if (ok) {
             s_cx = nx; s_cy = ny;
+            s_pq1 = q1; s_pq2 = q2;
         } else {
             /* 路径中间穿过了不可达/超限区域: 停在原地 */
             s_tx = s_cx; s_ty = s_cy;
