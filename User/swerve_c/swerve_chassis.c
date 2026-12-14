@@ -485,6 +485,11 @@ static void run_ready(SwerveChassis *c)
         robot_cmd = SwerveKin_FieldToRobot(&robot_cmd, yaw - c->yaw_zero);
     }
 
+    /* 5.5) 安全钩子（防撞限速）：此时一定是车体系 */
+    if (c->hw.safety_hook != NULL) {
+        c->hw.safety_hook(c, &robot_cmd, c->hw.safety_hook_ctx);
+    }
+
     /* 6) 根据最终指令是否为零，走停车或运动两条输出路径 */
     if (is_stop_command(c, &robot_cmd)) {
         output_stop(c);
