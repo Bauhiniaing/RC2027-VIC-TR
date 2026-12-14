@@ -237,6 +237,111 @@ float SwerveAdapter_HeadingErrDeg(void)
     return s_hdg_err * RAD2DEG;
 }
 
+/* ---------------- 激光防撞（safety_hook，1ms 中断里执行，车体系） ----------------
+ * 激光驱动通过 SwerveAdapter_SetRange 把读数存进缓存；底盘通过 hw.range[].read 读缓存，
+ * 中断里不碰任何传感器硬件，不会阻塞。 */
+_Static_assert(SWERVE_RANGE_DIR_NUM == SWERVE_RANGE_NUM, "SWERVE_RANGE_NUM 要和方向数一致");
+
+#define RANGE_NO_LIMIT  1.0e6f
+
+static const float k_range_offset[SWERVE_RANGE_DIR_NUM] = {
+    SWERVE_RANGE_OFFSET_FRONT, SWERVE_RANGE_OFFSET_BACK,
+    SWERVE_RANGE_OFFSET_LEFT,  SWERVE_RANGE_OFFSET_RIGHT,
+};
+static uint8_t k_range_dir[SWERVE_RANGE_DIR_NUM] = { 0, 1, 2, 3 };   /* 作为 hw.range[i].ctx */
+
+static volatile float    s_range_m[SWERVE_RANGE_DIR_NUM];      /* 激光原始读数 m */
+static volatile uint32_t s_range_tick[SWERVE_RANGE_DIR_NUM];   /* 0 = 从没收到 / 已标记无效 */
+static volatile float    s_range_min[SWERVE_RANGE_DIR_NUM] = { 
+    SWERVE_RANGE_MIN_M, SWERVE_RANGE_MIN_M, SWERVE_RANGE_MIN_M, SWERVE_RANGE_MIN_M,
+};
+static volatile uint8_t  s_range_enable = SWERVE_RANGE_ENABLE;
+static volatile uint8_t  s_range_limiting;
+static float s_range_cap[SWERVE_RANGE_DIR_NUM] = {             /* 各方向当前允许的最大速度 m/s */
+    RANGE_NO_LIMIT, RANGE_NO_LIMIT, RANGE_NO_LIMIT, RANGE_NO_LIMIT,
+};
+
+void SwerveAdapter_SetRange(SwerveRangeDir dir, float dist_m)
+{
+    if ((unsigned)dir >= SWERVE_RANGE_DIR_NUM || isnan(dist_m)) return;
+    uint32_t t = HAL_GetTick();
+    s_range_m[dir] = dist_m;                /* 先写数据再写时间戳 */
+    s_range_tick[dir] = (t == 0U) ? 1U : t; /* 0 留给「无效」 */
+}
+
+void SwerveAdapter_SetRangeInvalid(SwerveRangeDir dir)
+{
+    if ((unsigned)dir < SWERVE_RANGE_DIR_NUM) s_range_tick[dir] = 0U;
+}
+
+void SwerveAdapter_SetRangeGuard(bool on)
+{
+    s_range_enable = on ? 1u : 0u;
+}
+
+void SwerveAdapter_SetRangeMin(SwerveRangeDir dir, float min_m)
+{
+    if ((unsigned)dir < SWERVE_RANGE_DIR_NUM) s_range_min[dir] = min_m;
+}
+
+/* hw.range[i].read：返回激光原始读数（不减偏置），超时 / 无效返回 false */
+static bool sw_range_read(void *ctx, float *dist_m)
+{
+    uint8_t d = *(const uint8_t *)ctx;
+    uint32_t t = s_range_tick[d];
+    if (t == 0U || (HAL_GetTick() - t) > SWERVE_RANGE_TIMEOUT_MS) return false;
+    *dist_m = s_range_m[d];
+    return true;
+}
+
+bool SwerveAdapter_GetClearance(SwerveRangeDir dir, float *dist_m)
+{
+    float raw;
+    if ((unsigned)dir >= SWERVE_RANGE_DIR_NUM || dist_m == NULL) return false;
+    if (!sw_range_read(&k_range_dir[dir], &raw)) return false;
+    *dist_m = raw - k_range_offset[dir];
+    return true;
+}
+
+bool SwerveAdapter_RangeLimiting(void)
+{
+    return s_range_limiting != 0;
+}
+
+static void sw_safety_hook(SwerveChassis *c, SwerveTwist *cmd, void *ctx)
+{
+    (void)ctx;
+    bool limiting = false;
+
+    for (int d = 0; d < SWERVE_RANGE_DIR_NUM; d++) {
+        /* 1) 按剩余距离算这个方向允许的最大速度：保证以 DECEL 刹车能停在最小距离外 */
+        float lim = RANGE_NO_LIMIT;
+        float min_m = s_range_min[d];
+        if (s_range_enable && min_m >= 0.0f) {
+            float clr;
+            if (SwerveAdapter_GetClearance((SwerveRangeDir)d, &clr)) {
+                float room = clr - min_m;
+                lim = (room > 0.0f) ? sqrtf(2.0f * SWERVE_RANGE_DECEL * room) : 0.0f;
+            } else if (SWERVE_RANGE_INVALID_STOP) {
+                lim = 0.0f;
+            }
+        }
+        /* 2) 收紧立即生效；放开按 DECEL 慢慢放，障碍物突然消失（读数跳变）时不会一下冲出去 */
+        if (lim < s_range_cap[d]) {
+            s_range_cap[d] = lim;
+        } else {
+            s_range_cap[d] = fminf(lim, s_range_cap[d] + SWERVE_RANGE_DECEL * c->dt);
+        }
+    }
+
+    /* 3) 只限制朝障碍物的分量，远离 / 横移 / 旋转不受影响 */
+    if (cmd->vx >  s_range_cap[SWERVE_RANGE_FRONT]) { cmd->vx =  s_range_cap[SWERVE_RANGE_FRONT]; limiting = true; }
+    if (cmd->vx < -s_range_cap[SWERVE_RANGE_BACK])  { cmd->vx = -s_range_cap[SWERVE_RANGE_BACK];  limiting = true; }
+    if (cmd->vy >  s_range_cap[SWERVE_RANGE_LEFT])  { cmd->vy =  s_range_cap[SWERVE_RANGE_LEFT];  limiting = true; }
+    if (cmd->vy < -s_range_cap[SWERVE_RANGE_RIGHT]) { cmd->vy = -s_range_cap[SWERVE_RANGE_RIGHT]; limiting = true; }
+    s_range_limiting = limiting ? 1u : 0u;
+}
+
 /* ---------------- 遥控器 ----------------
  * 在 Swerve_Update 里（1ms 中断）调用。返回 false = 不接管 → 没有上位机指令时就是零速刹停。 */
 /* 遥控用的坐标系：SWERVE_MODE_ROBOT 或 SWERVE_MODE_FIELD。
@@ -381,7 +486,9 @@ int SwerveAdapter_Diag(const SwerveChassis *c, bool started, char *buf, int n)
             bool need_imu = (s_rc_frame == SWERVE_MODE_FIELD) || s_hdg_enable;
             const char *sfx = !need_imu ? "" : !SwerveAdapter_ImuReady() ? " noIMU"
                             : s_hdg_enable ? " +H" : "";
-            snprintf(buf, n, "RUN %s%s", s_rc_frame == SWERVE_MODE_FIELD ? "FIELD" : "ROBOT", sfx);
+            /* 末尾 W = 激光防撞正在限速（靠近障碍物了） */
+            snprintf(buf, n, "RUN %s%s%s", s_rc_frame == SWERVE_MODE_FIELD ? "FIELD" : "ROBOT", sfx,
+                     s_range_limiting ? " W" : "");
         }
         return 0;
 
@@ -449,6 +556,13 @@ bool SwerveAdapter_Init(SwerveChassis *chassis)
     hw.remote.ctx  = chassis;
 
     hw.cmd_hook = sw_cmd_hook;      /* 航向保持（陀螺仪闭环） */
+
+    /* 激光防撞：4 路读缓存（激光驱动调 SwerveAdapter_SetRange 填），车体系下限速 */
+    for (i = 0; i < SWERVE_RANGE_DIR_NUM; i++) {
+        hw.range[i].read = sw_range_read;
+        hw.range[i].ctx  = &k_range_dir[i];
+    }
+    hw.safety_hook = sw_safety_hook;
 
     return Swerve_Init(chassis, &cfg, &hw);
 }

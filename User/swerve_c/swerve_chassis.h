@@ -304,6 +304,17 @@ typedef struct {
      */
     void            (*cmd_hook)(struct SwerveChassis *chassis, SwerveTwist *cmd, void *ctx);
     void             *cmd_hook_ctx;
+
+    /**
+     * 【可选】安全钩子：防撞限速等「最后一道」限制。
+     *
+     * 每个周期（仅 READY 状态）在「场地系 → 车体系转换之后、解算之前」调用一次，
+     * 所以 *cmd 永远是车体系（和装在车身上的激光方向一致），不管当前是什么模式。
+     * 在 cmd_hook 之后执行，cmd_hook 的修改也会被它限制。
+     * 只应该减小速度，不要加速度（这里的修改不经过加速度限制）。
+     */
+    void            (*safety_hook)(struct SwerveChassis *chassis, SwerveTwist *cmd, void *ctx);
+    void             *safety_hook_ctx;
 } SwerveHw;
 
 /* ============================================================================
@@ -402,7 +413,7 @@ typedef struct SwerveChassis {
     SwerveTwist odom;           /* 正解得到的实际底盘速度（车体系） */
 
     SwerveWheelState meas[SWERVE_WHEEL_NUM];    /* 各轮实际状态（本周期读到的反馈） */
-    SwerveWheelState target[SWERVE_WHEEL_NUM];  /* 各轮目标状态（本周期发给电机的值） */
+    SwerveWheelState target[SWERVE_WHEEL_NUM];  /* 各轮目标状态（本周期发给电机的值） */ 
     float lock_angle[SWERVE_WHEEL_NUM];         /* X 形锁死时各轮的舵角，Init 时算好 */
 
     float    yaw_zero;          /* 场地系零点：陀螺仪读数减去它才是场地系朝向 */
@@ -412,7 +423,7 @@ typedef struct SwerveChassis {
     bool     time_valid;        /* last_us 是否有效（第一次 Update 之前为 false） */
     bool     parked;            /* 是否已经摆成 X 形 */
     float    dt;                /* 本周期的时间间隔 s */
-} SwerveChassis;
+} SwerveChassis;  
 
 /* ============================================================================
  *  函数

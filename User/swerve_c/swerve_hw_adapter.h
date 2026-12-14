@@ -81,6 +81,34 @@
 #define SWERVE_HDG_MAX_WZ       0.5f     /* 修正角速度上限 rad/s */
 #define SWERVE_HDG_DEADBAND_DEG 0.5f     /* 误差小于这个不修正 °，防止小幅来回抖 */
 
+/* ---- 激光防撞（四个方向单点测距，水平距离）----
+ * 效果：朝障碍物方向的速度按剩余距离限制，越近越慢，到最小距离时这个方向速度为 0，
+ *       遥控推满也撞不上；远离障碍、横移、原地转不受影响。
+ * 限速公式：v_max = sqrt(2 · SWERVE_RANGE_DECEL · (距离 - 偏置 - 最小距离))
+ * 激光驱动只需要周期性调用 SwerveAdapter_SetRange(dir, 距离)（主循环或中断都行）。
+ * 某个方向没接 / 超时 / 报无效 → 这个方向不限速（SWERVE_RANGE_INVALID_STOP 改 1 则禁止朝它走）。
+ * ⚠ 单点激光只看正前 / 正后 / 正左 / 正右一条线，车角、旋转扫过的区域测不到。 */
+#define SWERVE_RANGE_ENABLE       1
+#define SWERVE_RANGE_MIN_M        0.20f   /* 车身边缘到障碍物必须保持的最小距离 m */
+#define SWERVE_RANGE_DECEL        1.0f    /* 假设的刹车减速度 m/s²。不能大于车实际能刹的（VESC 斜坡也会限制），
+                                             刹不住、停得比最小距离近就调小 */
+#define SWERVE_RANGE_TIMEOUT_MS   100U    /* 超过这么久没收到新数据算无效 */
+#define SWERVE_RANGE_INVALID_STOP 0       /* 0 = 无效方向不限速；1 = 无效方向禁止朝它走（全部装好后建议改 1） */
+/* 激光安装位置到车身边缘的距离 m（激光装在车身内侧时为正）：测到的距离减去它才是车身边缘到障碍物 */
+#define SWERVE_RANGE_OFFSET_FRONT 0.0f
+#define SWERVE_RANGE_OFFSET_BACK  0.0f
+#define SWERVE_RANGE_OFFSET_LEFT  0.0f
+#define SWERVE_RANGE_OFFSET_RIGHT 0.0f
+
+/* 激光方向，同时是 hw.range[] / Swerve_GetRange 的下标 */
+typedef enum {
+    SWERVE_RANGE_FRONT = 0,   /* 车头方向 +x */
+    SWERVE_RANGE_BACK,        /* 车尾方向 -x */
+    SWERVE_RANGE_LEFT,        /* 车左方向 +y */
+    SWERVE_RANGE_RIGHT,       /* 车右方向 -y */
+    SWERVE_RANGE_DIR_NUM
+} SwerveRangeDir;
+
 /**
  * @brief  初始化舵轮底盘（内部完成：VESC 反馈接收、DWT 时基、硬件接口、Swerve_Init）
  * @return Swerve_Init 的结果：false 表示参数或接口有问题
@@ -124,5 +152,23 @@ void SwerveAdapter_SetHeadingHold(bool on);
 bool SwerveAdapter_HeadingHoldActive(void);
 /** 航向保持目标与当前朝向的误差 °（调试显示用） */
 float SwerveAdapter_HeadingErrDeg(void);
+
+/* ---------------- 激光防撞接口 ---------------- */
+
+/** 激光驱动调用：更新某个方向的测距（m，激光原始读数，不用减偏置）。
+ *  传感器报无效 / 超量程时调用 SwerveAdapter_SetRangeInvalid。主循环或中断里都可以调 */
+void SwerveAdapter_SetRange(SwerveRangeDir dir, float dist_m);
+void SwerveAdapter_SetRangeInvalid(SwerveRangeDir dir);
+
+/** 防撞总开关（运行中可调
+，比如要贴近取放物品时临时 关掉），默认 SWERVE_RANGE_ENABLE */
+void SwerveAdapter_SetRangeGuard(bool on);
+/** 单独改某个方向的最小距离 m（<0 = 这个方向不防撞），默认都是 SWERVE_RANGE_MIN_M */
+void SwerveAdapter_SetRangeMin(SwerveRangeDir dir, float min_m);
+
+/** 某个方向车身边缘到障碍物的距离 m（已减偏置）。无效返回 false */
+bool SwerveAdapter_GetClearance(SwerveRangeDir dir, float *dist_m);
+/** 本周期是否有方向正在被防撞限速（调试显示用） */
+bool SwerveAdapter_RangeLimiting(void);
 
 #endif /* SWERVE_HW_ADAPTER_H */
