@@ -71,6 +71,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/dm_motor/DM_Motor.c
     User/dm_motor/bsp_can_dm.c
     User/unitree/unitree_motor.c
+    User/robstride/robstride.c
+    User/robstride/rs_test.c
     User/swerve_c/swerve_kinematics.c
     User/swerve_c/swerve_chassis.c
     User/swerve_c/swerve_hw_adapter.c
@@ -87,6 +89,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     User/imu
     User/dm_motor
     User/unitree
+    User/robstride
     User/swerve_c
 )
 

@@ -22,6 +22,8 @@
 #include "steer_home.h"
 #include "arm.h"
 #include "unitree_motor.h"
+#include "robstride.h"
+#include "rs_test.h"
 #include <stdio.h>
 #include <math.h>
 
@@ -52,6 +54,12 @@
  *     开了它，上面两个速度测试自动不生效。0 = 关
  * 0° = 上电位置。每次换目标前打印一行：各电机误差和是否到位。⚠ 先架空！测完改回 0 */
 #define ANGLE_TEST_ENABLE    0
+
+/* ---------------- 灵足速度环 / 角度环测试（见 rs_test.h） ----------------
+ * 1 = 上电后 ID1、ID2 先跑速度环（±5 rad/s），再跑角度环（0 → +360° → 0 → -360° → 0），
+ *     串口每段打印一行 [RS-TEST]；这时 Z 轴驱动不运行。0 = 关，正常跑 Z 轴。
+ * ⚠ 先架空！测完改回 0 */
+#define RS_TEST_ENABLE       1
 
 /* ---------------- 机械臂 (见 arm.h) ----------------
  * 1 = 启用：串口每 500ms 打印一行 [ARM]/[ARM-CAL]（代替电机状态表）；
@@ -182,6 +190,11 @@ void p1_init(void)
 #if ARM_ENABLE
     arm_init();       /* 机械臂：8010 方案 B 零点，必须在 unitree_init() 之后 */
 #endif
+#if RS_TEST_ENABLE
+    rs_test_init();   /* 灵足速度环/角度环测试，⚠ 架空 */
+#else
+    rs_init();        /* 灵足 Z 轴（FDCAN3）：⚠ 上电时机构必须在高位，见 robstride.h */
+#endif
     LCD_Init();
     lcd_key_init();   /* 屏幕五向键：PA5 ADC1_INP19，ADC 由 CubeMX 初始化 */
     ui_init();        /* 多页面显示，五向键切页，见 ui_lcd.h */
@@ -202,6 +215,11 @@ void p1_1ms(void)
 void p1_loop(uint32_t now)
 {
     static uint32_t last_print, last_rc;
+#if RS_TEST_ENABLE
+    rs_test_poll(now);
+#else
+    rs_poll(now);     /* 灵足 Z 轴：上电初始化 + 运动到位判断，不阻塞 */
+#endif
     ui_poll(now);     /* 屏幕按键 + 页面刷新 */
 #if ANGLE_TEST_ENABLE
     {

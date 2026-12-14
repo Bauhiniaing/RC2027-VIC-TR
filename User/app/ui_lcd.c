@@ -22,6 +22,8 @@
 #include "arm.h"
 #include "app_chassis.h"
 #include "vesc.h"
+#include "robstride.h"
+#include "rs_test.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -184,6 +186,39 @@ static uint16_t arm_color(void)
     }
 }
 
+/* 灵足 Z 轴：READY 绿，FAULT 红，其它（PROBE/INIT/MOVING）黄 */
+static uint16_t z_color(void)
+{
+    switch (rs_z_state()) {
+    case RS_Z_READY: return C_OK;
+    case RS_Z_FAULT: return C_BAD;
+    default:         return C_WARN;
+    }
+}
+
+/* 一行 Z 状态：READY 显示停在哪，MOVING 显示目标，FAULT 显示原因；后面跟深度 mm */
+static void z_row(int i, const char *label)
+{
+    float mm;
+    char d[12];
+    if (rs_test_active()) {   /* 灵足测试中：Z 轴不运行，这行显示测试进度 */
+        row(i, C_WARN, "RSTEST %s", rs_test_phase());
+        return;
+    }
+    if (rs_z_depth_mm(&mm) == 0) snprintf(d, sizeof(d), "%5.1fmm", mm);
+    else                         snprintf(d, sizeof(d), "  --");
+    switch (rs_z_state()) {
+    case RS_Z_READY:
+        row(i, z_color(), "%s READY %-4s %s", label, rs_z_pos_name(rs_z_at()), d); break;
+    case RS_Z_MOVING:
+        row(i, z_color(), "%s ->%-4s     %s", label, rs_z_pos_name(rs_z_target()), d); break;
+    case RS_Z_FAULT:
+        row(i, z_color(), "%s FAULT %s", label, rs_z_fault_name()); break;
+    default:
+        row(i, z_color(), "%s %s", label, rs_z_state_name()); break;
+    }
+}
+
 static uint16_t steer_color(void)
 {
     steer_home_state_t s = steer_home_state();
@@ -243,7 +278,7 @@ static void page_summary(uint32_t now)
         int lv = app_swerve_diag(d, sizeof(d));
         row(9, lv == 0 ? C_OK : lv == 1 ? C_WARN : C_BAD, "CHASS  %s", d);
     }
-    row(10, C_DIM, "press ^ v < > for detail pages");
+    z_row(10, "Z     ");
     row(11, C_DIM, "lcd key: %-5s adc %4u", lcd_key_name(lcd_key_now()), lcd_key_raw());
 }
 
@@ -315,6 +350,22 @@ static void page_motor(uint32_t now)
         uint8_t on = unitree_is_online(i);
         row(r++, !on ? C_BAD : u->merror ? C_WARN : C_OK, "%-6.6s %s %8.1fd T%-3d e%u",
             unitree_cfg(i)->name, on ? "ON" : "--", u->out_deg, u->temp, u->merror);
+    }
+
+    /* 灵足 Z 轴（FDCAN3）：在线 + 模式(0复位1标定2运行) + 故障位 + 温度 + 转速 */
+    if (rs_test_active()) {
+        /* 测试中：每台一行，在线 + 故障位 + 角度 + 转速 */
+        for (int k = 0; k < RS_TEST_NUM && r < UI_ROWS; k++) {
+            const rs_test_motor_t *m = rs_test_motor(k);
+            row(r++, !m->online ? C_BAD : (m->fault || m->fb_err) ? C_WARN : C_OK,
+                "RS%-2u %s e%02X %8.1fd %6.2fr/s", m->id, m->online ? "ON" : "--",
+                m->fb_err, m->pos_rad * 57.2957795f, m->spd_rad_s);
+        }
+    } else if (r < UI_ROWS) {
+        const rs_info_t *ri = rs_info();
+        row(r++, !ri->online ? C_BAD : ri->fb_err ? C_WARN : C_OK, "RS%-2u %s m%u e%02X T%-3.0f %6.2fr/s",
+            (unsigned)RS_MOTOR_ID, ri->online ? "ON" : "--", ri->fb_mode, ri->fb_err,
+            ri->temp_c, ri->spd_rad_s);
     }
 
     while (r < UI_ROWS) row(r++, C_TXT, "");
@@ -406,7 +457,7 @@ static void page_mech(uint32_t now)
         else          row(9, C_BAD, "  M2  --  4310 offline");
         if (DM_Motor_IsOnline(1)) row(10, C_TXT, "  TOOL %+8.2f  (4340)", DM_Motor_GetAngle(1));
         else                      row(10, C_DIM, "  TOOL --  4340 offline");
-        row(11, C_DIM, "copy ROT/M2 into arm_cal.html");
+        z_row(11, "Z     ");   /* 标定时没地方放提示行，换成 Z 轴 */
         return;
     }
     if (arm_state() == ARM_FAULT)
@@ -421,8 +472,11 @@ static void page_mech(uint32_t now)
         row(9, CYAN, "  X  %+7.1f  Y  %+7.1f mm", x, y);
     else
         row(9, C_DIM, "  X  --      Y  --");
-    row(10, C_TXT, "");
-    row(11, C_DIM, "RC btn1 = teach point (serial)");
+    z_row(10, "Z     ");
+    {
+        const rs_info_t *ri = rs_info();
+        row(11, ri->online ? C_TXT : C_DIM, "  pos %+9.2f rad  e%02X", ri->pos_rad, ri->fb_err);
+    }
 }
 
 /* ---------------------------------------------------------------- 入口 */
