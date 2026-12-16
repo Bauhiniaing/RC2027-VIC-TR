@@ -21,6 +21,7 @@
 #include "unitree_motor.h"
 #include "steer_home.h"
 #include <stdio.h>
+#include "lcd.h"
 
 #define TLM_PERIOD_MS   500  /* 回传遥控器 2Hz */
 
@@ -88,6 +89,8 @@ void app_loop(void)
     steer_home_poll();
 
     p1_loop(now);
+    // LCD_ShowChinese(84, 100, (const char *)"张佳歆小乐乐", WHITE, BLACK, 16, 0);
+
     chassis_loop(now);
 
     if (now - last_tlm >= TLM_PERIOD_MS) {

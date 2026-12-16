@@ -16,8 +16,8 @@ static const key_win_t k_win[] = {
     {  650, 1050, LCD_KEY_RIGHT },
     { 1450, 1850, LCD_KEY_LEFT  },
     { 2150, 2550, LCD_KEY_UP    },
-    { 2800, 3500, LCD_KEY_DOWN  },
-    { 3600, 4095, LCD_KEY_NONE  },   /* 松开：H7_TR 实测松开值可能不到 4095，放宽 */
+    { 2750, 3250, LCD_KEY_DOWN  },
+    { 3350, 4095, LCD_KEY_NONE  },   /* 松开：H7_TR 实测约 3500，不是 4095 */
 };
 #define KEY_INVALID ((lcd_key_t)0xFF)
 
