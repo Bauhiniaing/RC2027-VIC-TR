@@ -442,21 +442,21 @@ static void page_mech(uint32_t now)
     }
 
     /* 机械臂 */
-    float q1, q2, x, y;
+    float q1, q2, x, y, e;
     if (arm_state() == ARM_UNCAL) {
         /* 没标定：直接显示标定表要抄的数，不用看串口
          *   ROT = 8010 转子原始角 -> ARM_J1_REF_ROTOR
          *   M1  = 8010 输出轴角(相对上电位置)，抬大臂看它变大还是变小 -> ARM_J1_DIR
-         *   M2  = 4310 读数 -> ARM_J2_REF_MOTOR；抬小臂看它变大变小 -> ARM_J2_DIR */
+         *   M2  = 4340 读数 -> ARM_J2_REF_MOTOR；抬小臂看它变大变小 -> ARM_J2_DIR */
         const unitree_motor_t *u = unitree_get(0);
-        uint8_t on1 = unitree_is_online(0), on2 = DM_Motor_IsOnline(2);
+        uint8_t on1 = unitree_is_online(0), on2 = DM_Motor_IsOnline(1);
         row(7, C_WARN, "ARM    CALIBRATE (not calibrated)");
         if (on1 && u) row(8, CYAN, "  ROT %+9.4f   M1 %+8.2f", u->rotor_pos, unitree_angle_deg(0));
         else          row(8, C_BAD, "  ROT --  8010 offline");
-        if (on2)      row(9, CYAN, "  M2  %+8.2f   (4310)", DM_Motor_GetAngle(2));
-        else          row(9, C_BAD, "  M2  --  4310 offline");
-        if (DM_Motor_IsOnline(1)) row(10, C_TXT, "  TOOL %+8.2f  (4340)", DM_Motor_GetAngle(1));
-        else                      row(10, C_DIM, "  TOOL --  4340 offline");
+        if (on2)      row(9, CYAN, "  M2  %+8.2f   (4340)", DM_Motor_GetAngle(1));
+        else          row(9, C_BAD, "  M2  --  4340 offline");
+        if (DM_Motor_IsOnline(2)) row(10, C_TXT, "  TOOL %+8.2f  (4310)", DM_Motor_GetAngle(2));
+        else                      row(10, C_DIM, "  TOOL --  4310 offline");
         z_row(11, "Z     ");   /* 标定时没地方放提示行，换成 Z 轴 */
         return;
     }
@@ -468,8 +468,8 @@ static void page_mech(uint32_t now)
         row(8, C_TXT, "  J1 %+7.1f  J2 %+7.1f deg", q1, q2);
     else
         row(8, C_DIM, "  J1 --      J2 --  (offline)");
-    if (arm_get_pos(&x, &y) == 0)
-        row(9, CYAN, "  X  %+7.1f  Y  %+7.1f mm", x, y);
+    if (arm_get_pos(&x, &y) == 0 && arm_get_ext(&e) == 0)
+        row(9, CYAN, "  X %+6.1f Y %+6.1f E %5.1f", x, y, e);
     else
         row(9, C_DIM, "  X  --      Y  --");
     z_row(10, "Z     ");

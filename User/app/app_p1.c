@@ -68,6 +68,7 @@
 #define ARM_ENABLE           1
 #define ARM_JOG_MAX_MM_S     80.0f   /* 摇杆推满时末端速度 */
 #define ARM_JOG_DEADBAND     0.08f
+#define ARM_EXT_JOG_MM_S     40.0f   /* 按键 2/3 伸缩点动速度 */
 #define ANGLE_TEST_DEG       90.0f  /* 输出轴 度 */
 #define ANGLE_TEST_SPD       2.0f   /* 转动速度 rad/s (输出轴) */
 #define ANGLE_TEST_PERIOD_MS 3000U
@@ -107,6 +108,10 @@ static void rc_test(void)
     float vx = fabsf(sk.rx) > ARM_JOG_DEADBAND ? sk.rx * ARM_JOG_MAX_MM_S : 0.0f;
     float vy = fabsf(sk.ry) > ARM_JOG_DEADBAND ? sk.ry * ARM_JOG_MAX_MM_S : 0.0f;
     arm_jog(vx, vy);
+
+    /* 按键 2 按住 = 大臂伸出，按键 3 按住 = 缩回；都松开 = 停 */
+    int ext_dir = crsf_get_button(2) - crsf_get_button(3);
+    arm_jog_ext(ext_dir * ARM_EXT_JOG_MM_S);
 
     /* 按键 1 按下沿：打印示教点 */
     static int last_k1;
