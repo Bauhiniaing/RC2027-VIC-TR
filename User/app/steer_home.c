@@ -22,8 +22,9 @@ static float s_last_hit_deg;           /* 上一次光电触发的角度（电�
 static float s_test_from_deg;          /* 本次测试开始转的位置 */
 
 /* 在中断里执行：只记下角度 */
-static void on_photo(void)
+static void on_photo(photo_ch_t ch)
 {
+    (void)ch;
     if (!s_armed) return;
     s_hit_deg = dji_motor_get(STEER_MOTOR)->out_angle_deg;
     s_hit = 1;
@@ -32,11 +33,7 @@ static void on_photo(void)
 
 static uint8_t blocked(void)
 {
-#if STEER_HOME_USE_EXTI
-    return photo_exti_raw();
-#else
-    return photo_poll()->state;
-#endif
+    return photo_raw(PHOTO_CH_STEER);
 }
 
 static void fail(uint8_t code)
@@ -58,11 +55,7 @@ static void start_seek(void)
 
 void steer_home_start(void)
 {
-#if STEER_HOME_USE_EXTI
-    photo_set_exti_cb(on_photo);
-#else
-    photo_set_poll_cb(on_photo);
-#endif
+    photo_set_cb(PHOTO_CH_STEER, on_photo);
     motor_ctrl_set_accel(STEER_MOTOR, STEER_HOME_ACCEL);   /* 启停走斜坡，不再一下打满电流 */
     s_fail = 0;
     s_t0 = HAL_GetTick();

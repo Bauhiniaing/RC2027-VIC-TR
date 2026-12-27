@@ -24,6 +24,7 @@
 #include "vesc.h"
 #include "robstride.h"
 #include "rs_test.h"
+#include "rs_rc.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -201,6 +202,12 @@ static void z_row(int i, const char *label)
 {
     float mm;
     char d[12];
+    if (rs_rc_active()) {     /* 灵足遥控手动模式：Z 轴不运行，这行显示使能/方向/故障 */
+        int flt = 0;
+        for (int k = 0; k < RS_RC_NUM; k++) if (rs_rc_motor(k)->state == RS_RC_FAULT) flt = 1;
+        row(i, flt ? C_BAD : (rs_rc_enabled() ? C_OK : C_WARN), "RSRC %s", rs_rc_phase());
+        return;
+    }
     if (rs_test_active()) {   /* 灵足测试中：Z 轴不运行，这行显示测试进度 */
         row(i, C_WARN, "RSTEST %s", rs_test_phase());
         return;
@@ -258,8 +265,9 @@ static void page_summary(uint32_t now)
     else
         row(5, C_BAD, "IMU    LOST");
 
-    uint8_t pe = photo_exti()->state, pp = photo_poll()->state;
-    row(6, (pe || pp) ? C_WARN : C_TXT, "PHOTO  E13:%d  E9:%d", pe, pp);
+    uint8_t p0 = photo_raw(PHOTO_CH_STEER), p1 = photo_raw(PHOTO_CH_2);
+    uint8_t p2 = photo_raw(PHOTO_CH_3),     p3 = photo_raw(PHOTO_CH_4);
+    row(6, (p0 || p1 || p2 || p3) ? C_WARN : C_TXT, "PHOTO 13:%d 9:%d 0:%d 2:%d", p0, p1, p2, p3);
 
     if (steer_home_state() == HOME_DONE)
         row(7, C_OK, "STEER  DONE %+7.1f", steer_get_angle());
@@ -353,7 +361,15 @@ static void page_motor(uint32_t now)
     }
 
     /* 灵足 Z 轴（FDCAN3）：在线 + 模式(0复位1标定2运行) + 故障位 + 温度 + 转速 */
-    if (rs_test_active()) {
+    if (rs_rc_active()) {
+        /* 遥控手动模式：每台一行，在线 + 状态 + 故障位 + 角度 + 转速 */
+        for (int k = 0; k < RS_RC_NUM && r < UI_ROWS; k++) {
+            const rs_rc_motor_t *m = rs_rc_motor(k);
+            row(r++, !m->online ? C_BAD : (m->state == RS_RC_FAULT || m->fb_err) ? C_WARN : C_OK,
+                "RS%-2u %s %-5.5s e%02X %7.1fd %6.2fr/s", m->id, m->online ? "ON" : "--",
+                rs_rc_state_name(m->state), m->fb_err, m->pos_rad * 57.2957795f, m->spd_rad_s);
+        }
+    } else if (rs_test_active()) {
         /* 测试中：每台一行，在线 + 故障位 + 角度 + 转速 */
         for (int k = 0; k < RS_TEST_NUM && r < UI_ROWS; k++) {
             const rs_test_motor_t *m = rs_test_motor(k);
@@ -386,12 +402,14 @@ static void page_sensor(uint32_t now)
         (unsigned long)is->frames, (unsigned long)is->crc_err, (unsigned long)is->uart_err);
     row(5, C_DIM, "  bytes %-9lu drop %lu", (unsigned long)is->bytes, (unsigned long)is->dropped);
 
-    /* 光电：挡住时黄色。hit 比 edge 少很多 = 有抖动 */
-    const photo_t *pe = photo_exti(), *pp = photo_poll();
-    row(6, pe->state ? C_WARN : C_TXT, "PE13 exti  %s", pe->state ? "BLOCKED" : "clear");
-    row(7, C_DIM, "  hit %-6lu edge %lu", (unsigned long)pe->hits, (unsigned long)pe->edges);
-    row(8, pp->state ? C_WARN : C_TXT, "PE9  poll  %s", pp->state ? "BLOCKED" : "clear");
-    row(9, C_DIM, "  hit %lu", (unsigned long)pp->hits);
+    /* 光电 4 路：挡住时黄色。hit 比 edge 少很多 = 有抖动 */
+    static const char *const k_photo_name[PHOTO_CH_NUM] = { "PE13", "PE9 ", "PA0 ", "PA2 " };
+    for (int i = 0; i < PHOTO_CH_NUM; i++) {
+        const photo_t *p = photo_get((photo_ch_t)i);
+        uint8_t blk = photo_raw((photo_ch_t)i);
+        row(6 + i, blk ? C_WARN : C_TXT, "%s %-7s h%-4lu e%lu", k_photo_name[i],
+            blk ? "BLOCKED" : "clear", (unsigned long)p->hits, (unsigned long)p->edges);
+    }
 
     row(10, C_TXT, "");
     row(11, lcd_key_now() ? C_WARN : C_DIM, "LCD key %-5s  adc %4u", lcd_key_name(lcd_key_now()), lcd_key_raw());

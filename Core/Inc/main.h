@@ -49,6 +49,8 @@ extern "C" {
 
 /* USER CODE END EM */
 
+void HAL_TIM_MspPostInit(TIM_HandleTypeDef *htim);
+
 /* Exported functions prototypes ---------------------------------------------*/
 void Error_Handler(void);
 
@@ -57,8 +59,15 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
-#define PHOTO_POLL_Pin GPIO_PIN_9
-#define PHOTO_POLL_GPIO_Port GPIOE
+#define PHOTO_EXTI3_Pin GPIO_PIN_0
+#define PHOTO_EXTI3_GPIO_Port GPIOA
+#define PHOTO_EXTI3_EXTI_IRQn EXTI0_IRQn
+#define PHOTO_EXTI4_Pin GPIO_PIN_2
+#define PHOTO_EXTI4_GPIO_Port GPIOA
+#define PHOTO_EXTI4_EXTI_IRQn EXTI2_IRQn
+#define PHOTO_EXTI2_Pin GPIO_PIN_9
+#define PHOTO_EXTI2_GPIO_Port GPIOE
+#define PHOTO_EXTI2_EXTI_IRQn EXTI9_5_IRQn
 #define PHOTO_EXTI_Pin GPIO_PIN_13
 #define PHOTO_EXTI_GPIO_Port GPIOE
 #define PHOTO_EXTI_EXTI_IRQn EXTI15_10_IRQn

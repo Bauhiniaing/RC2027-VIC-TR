@@ -57,7 +57,7 @@ uint16_t crsf_get_us(int ch);
 /* 映射到 -1.0 ~ +1.0，中位 0。适合摇杆通道，失控时返回 0 */
 float crsf_get_axis(int ch);
 
-/* 拨杆三档：返回 0 / 1 / 2（低/中/高），失控时返回 0 */
+/* 拨杆三档：返回 0 / 1 / 2（低/中/高），失控时返回 -1（不要把失控当成 0 档） */
 int crsf_get_switch(int ch);
 
 /* ---- 摇杆（已按实测方向统一：往前推 = 正，往右推 = 正，范围 -1~+1） ----
@@ -92,7 +92,7 @@ rc_sticks_t crsf_get_sticks(void);
 #define RC_BTN_FIRST_CH  6
 #define RC_BTN_NUM       6
 
-/* 拨杆 1/2 档位：0 / 1 / 2，失控时返回 0 */
+/* 拨杆 1/2 档位：0 / 1 / 2，失控时返回 -1 */
 static inline int crsf_get_sw1(void) { return crsf_get_switch(RC_SW1_CH); }
 static inline int crsf_get_sw2(void) { return crsf_get_switch(RC_SW2_CH); }
 
@@ -112,7 +112,8 @@ void crsf_send_battery(float voltage, float current, uint32_t used_mah, uint8_t 
 /* 姿态：单位弧度 */
 void crsf_send_attitude(float pitch, float roll, float yaw);
 
-/* 飞行模式字符串，例如 "AUTO"，最多 15 个字符，遥控器屏幕上可以显示当前状态 */
+/* 状态字符串（0x21 flight mode 帧），最多 31 个字符，以 '\0' 结尾。
+ * 遥控器按首字符分流显示：'M' 电机在线数、'A' 机械臂、其他 车状态（t_mode） */
 void crsf_send_flight_mode(const char *mode);
 
 #endif

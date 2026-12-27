@@ -15,7 +15,6 @@
 #include <stdint.h>
 
 #define STEER_MOTOR          MOTOR_M3508_1
-#define STEER_HOME_USE_EXTI  1        /* 1 = 用 PE13 外部中断；0 = 用 PE9 轮询 */
 #define STEER_HOME_DIR       (+1)     /* 找零方向，反了改 -1 */
 #define STEER_HOME_RPM       20.0f    /* 找零速度，输出轴 rpm（20rpm = 120°/s）。越慢光电定位越准 */
 #define STEER_RETURN_RPM     10.0f    /* 找到光电后转回零点的限速，输出轴 rpm */

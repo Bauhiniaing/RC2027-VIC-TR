@@ -156,6 +156,10 @@ void vesc_init(void) {
   (void)bsp_fdcan_register_rx(VESC_FDCAN, vesc_rx_cb);
 }
 
+uint8_t vesc_ctrl_id(uint8_t idx) {
+  return (idx < VESC_NUM) ? k_vesc_id[idx] : 0U;
+}
+
 bool vesc_get_erpm(uint8_t idx, float *erpm) {
   if (idx >= VESC_NUM || erpm == NULL) {
     return false;

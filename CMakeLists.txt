@@ -49,6 +49,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/bsp/bsp_usb_printf.c
     User/bsp/bsp_crsf.c
     User/bsp/bsp_photo.c
+    User/bsp/bsp_servo.c
     User/bsp/bsp_lcd_key.c
     User/motor/dji_motor.c
     User/motor/motor_cfg.c
@@ -73,6 +74,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/unitree/unitree_motor.c
     User/robstride/robstride.c
     User/robstride/rs_test.c
+    User/robstride/rs_rc.c
     User/swerve_c/swerve_kinematics.c
     User/swerve_c/swerve_chassis.c
     User/swerve_c/swerve_hw_adapter.c

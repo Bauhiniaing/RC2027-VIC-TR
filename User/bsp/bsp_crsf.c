@@ -29,6 +29,8 @@ static volatile uint16_t s_ch[CRSF_CH_NUM] = {
 };
 static volatile uint32_t s_last_ch_ms;
 static volatile uint8_t  s_got_ch;      /* 上电后收到过至少一帧通道 */
+static volatile uint32_t s_last_link_ms;
+static volatile uint8_t  s_got_link;
 static volatile crsf_link_t s_link;
 static volatile crsf_stat_t s_stat;
 
@@ -85,6 +87,8 @@ static void handle_frame(const uint8_t *f)
         s_link.down_rssi   = pl[7];
         s_link.down_lq     = pl[8];
         s_link.down_snr    = (int8_t)pl[9];
+        s_last_link_ms = HAL_GetTick();
+        s_got_link = 1;
         break;
     default:
         break;   /* 其他帧（设备信息、参数等）不处理 */
@@ -148,13 +152,34 @@ void crsf_init(void)
 /* ------------------------------------------------------------------ 读取接口 */
 int crsf_is_connected(void)
 {
-    return s_got_ch && (HAL_GetTick() - s_last_ch_ms < CRSF_TIMEOUT_MS);
+    if (!s_got_ch || HAL_GetTick() - s_last_ch_ms >= CRSF_TIMEOUT_MS) return 0;
+    /* 接收机 failsafe 设成"保持最后值"时会继续发通道帧，此时只能靠链路统计 LQ=0 判断失控 */
+    if (s_got_link && HAL_GetTick() - s_last_link_ms < CRSF_TIMEOUT_MS && s_link.up_lq == 0) return 0;
+    return 1;
 }
 
 uint16_t crsf_get_raw(int ch)
 {
     if (ch < 0 || ch >= CRSF_CH_NUM) return CRSF_CH_MID;
     return s_ch[ch];
+}
+
+/* 关中断一次性拷贝 16 个通道，保证来自同一帧 */
+static void snapshot(uint16_t out[CRSF_CH_NUM])
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    for (int i = 0; i < CRSF_CH_NUM; i++) out[i] = s_ch[i];
+    __set_PRIMASK(primask);
+}
+
+static float raw_to_axis(uint16_t raw)
+{
+    float v = ((float)raw - CRSF_CH_MID) / (float)(CRSF_CH_MAX - CRSF_CH_MID);
+    if (v > 1.0f) v = 1.0f;
+    if (v < -1.0f) v = -1.0f;
+    if (v > -0.02f && v < 0.02f) v = 0.0f;     /* 中位小死区 */
+    return v;
 }
 
 uint16_t crsf_get_us(int ch)
@@ -166,16 +191,12 @@ uint16_t crsf_get_us(int ch)
 float crsf_get_axis(int ch)
 {
     if (!crsf_is_connected()) return 0.0f;
-    float v = ((float)crsf_get_raw(ch) - CRSF_CH_MID) / (float)(CRSF_CH_MAX - CRSF_CH_MID);
-    if (v > 1.0f) v = 1.0f;
-    if (v < -1.0f) v = -1.0f;
-    if (v > -0.02f && v < 0.02f) v = 0.0f;     /* 中位小死区，防止摇杆回中时轻微漂移 */
-    return v;
+    return raw_to_axis(crsf_get_raw(ch));
 }
 
 int crsf_get_switch(int ch)
 {
-    if (!crsf_is_connected()) return 0;
+    if (!crsf_is_connected()) return -1;   /* -1 = 失控，和 0 档区分开 */
     uint16_t us = crsf_get_us(ch);
     if (us < 1300) return 0;
     if (us > 1700) return 2;
@@ -184,11 +205,14 @@ int crsf_get_switch(int ch)
 
 rc_sticks_t crsf_get_sticks(void)
 {
-    rc_sticks_t s;
-    s.lx = RC_LX_SIGN * crsf_get_axis(RC_LX_CH);
-    s.ly = RC_LY_SIGN * crsf_get_axis(RC_LY_CH);
-    s.rx = RC_RX_SIGN * crsf_get_axis(RC_RX_CH);
-    s.ry = RC_RY_SIGN * crsf_get_axis(RC_RY_CH);
+    rc_sticks_t s = {0};
+    if (!crsf_is_connected()) return s;
+    uint16_t ch[CRSF_CH_NUM];
+    snapshot(ch);
+    s.lx = RC_LX_SIGN * raw_to_axis(ch[RC_LX_CH]);
+    s.ly = RC_LY_SIGN * raw_to_axis(ch[RC_LY_CH]);
+    s.rx = RC_RX_SIGN * raw_to_axis(ch[RC_RX_CH]);
+    s.ry = RC_RY_SIGN * raw_to_axis(ch[RC_RY_CH]);
     return s;
 }
 
@@ -245,9 +269,12 @@ void crsf_send_attitude(float pitch, float roll, float yaw)
 
 void crsf_send_flight_mode(const char *mode)
 {
-    uint8_t p[16];
+    /* 字符串最长 31 字符（CRSF 帧总长 35 字节，ELRS 回传可以转发）。
+     * 用来给遥控器发状态行：每行第一个字母决定显示到哪个文本控件：
+     *   'M' = 电机在线数, 'A' = 机械臂, 其他 = 车状态（TR RUN 等） */
+    uint8_t p[32];
     uint8_t n = 0;
-    while (mode[n] && n < 15) { p[n] = (uint8_t)mode[n]; n++; }
+    while (mode[n] && n < 31) { p[n] = (uint8_t)mode[n]; n++; }
     p[n++] = 0;   /* 以 '\0' 结尾 */
     send_frame(CRSF_TYPE_FLIGHTMODE, p, n);
 }

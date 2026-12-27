@@ -87,6 +87,8 @@ void vesc_init(void);
 bool vesc_get_erpm(uint8_t idx, float *erpm);
 /* 斜坡后实际发给某台 VESC 的 ERPM（调试显示用） */
 float vesc_get_out_erpm(uint8_t idx);
+/* 某台 VESC 在 CAN 上的 Controller ID（31~34）；idx 越界返回 0 */
+uint8_t vesc_ctrl_id(uint8_t idx);
 
 /* VESC CAN 控制发送接口（输入超出范围会被限幅，NaN 按 0 处理） */
 void comm_can_set_duty(uint8_t controller_id, float duty);

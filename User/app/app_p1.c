@@ -24,6 +24,8 @@
 #include "unitree_motor.h"
 #include "robstride.h"
 #include "rs_test.h"
+#include "rs_rc.h"
+#include "bsp_servo.h"
 #include <stdio.h>
 #include <math.h>
 
@@ -55,19 +57,42 @@
  * 0° = 上电位置。每次换目标前打印一行：各电机误差和是否到位。⚠ 先架空！测完改回 0 */
 #define ANGLE_TEST_ENABLE    0
 
+/* ---------------- 舵机遥控点动（TIM1_CH2 / PA9，180° 舵机） ----------------
+ * 1 = SW1 拨到 2 档、SW2 拨到 1 档 (中位) 且遥控在线时响应：
+ *     按住按键 1 = 角度增大，按住按键 2 = 角度减小，松开停在当前位置（按住转、松开停）。
+ *     两个一起按 / 拨杆不在 2 1 / 失控 → 不动。和机械臂 (SW 2 2 时用按键 1/2/3)、
+ *     灵足电机 (SW 2 2 时用按键 4/5) 档位不同，不冲突。0 = 关 */
+#define RC_SERVO_ENABLE      1
+#define RC_SERVO_SW1_POS     2        /* 拨杆 1 档位 */
+#define RC_SERVO_SW2_POS     1        /* 拨杆 2 档位（中间） */
+#define RC_SERVO_BTN_POS     1        /* 按住 = 角度增大（往 180°） */
+#define RC_SERVO_BTN_NEG     2        /* 按住 = 角度减小（往 0°） */
+#define RC_SERVO_DIR         (+1)     /* 按键 1 实际往 0° 走就改成 -1 */
+#define RC_SERVO_SPD_DEG_S   90.0f    /* 按住时角速度 °/s（0→180° 约 2s） */
+
+/* ---------------- 灵足遥控手动正反转（见 rs_rc.h） ----------------
+ * 1 = 上电等 ID1、ID2 在线并切到速度模式；SW1、SW2 都拨到 2 档时，
+ *     按住按键 4 = 两台同时正转，按住按键 5 = 两台同时反转，松开/失控/拨杆离开 2 2 就停。
+ *     这时 rs_test 和 Z 轴驱动都不运行（三者都用 ID1/ID2 或 ID2）。0 = 关。
+ * ⚠ 先架空！测完改回 0 */
+#define RS_RC_ENABLE         1
+
 /* ---------------- 灵足速度环 / 角度环测试（见 rs_test.h） ----------------
  * 1 = 上电后 ID1、ID2 先跑速度环（±5 rad/s），再跑角度环（0 → +360° → 0 → -360° → 0），
  *     串口每段打印一行 [RS-TEST]；这时 Z 轴驱动不运行。0 = 关，正常跑 Z 轴。
  * ⚠ 先架空！测完改回 0 */
-#define RS_TEST_ENABLE       1
+#define RS_TEST_ENABLE       0   /* 开了 RS_RC_ENABLE 时必须为 0 */
 
 /* ---------------- 机械臂 (见 arm.h) ----------------
  * 1 = 启用：串口每 500ms 打印一行 [ARM]/[ARM-CAL]（代替电机状态表）；
- *     右摇杆点动末端（右推 = x 前伸，前推 = y 上升），按键 1 打印一行示教点位 [TEACH]。
+ *     SW1、SW2 都拨到 2 档 (PC0/PC2 一侧) 才响应; 右摇杆前后 = 末端 x 前伸/后缩，左摇杆前后 = 末端 y 上升/下降，
+ *     按键 2/3 按住 = 伸出/缩回，按键 1 打印一行示教点位 [TEACH]。
  * arm.c 里 ARM_CALIBRATED = 0 时臂不会动，只打印标定数据。⚠ 第一次动先在空旷处、速度调小 */
 #define ARM_ENABLE           1
 #define ARM_JOG_MAX_MM_S     80.0f   /* 摇杆推满时末端速度 */
 #define ARM_JOG_DEADBAND     0.08f
+#define ARM_JOG_X_SIGN       (+1)    /* 右摇杆前推 = 末端前伸; 反了改 -1 */
+#define ARM_JOG_Y_SIGN       (+1)    /* 左摇杆前推 = 末端上升; 反了改 -1 */
 #define ARM_EXT_JOG_MM_S     40.0f   /* 按键 2/3 伸缩点动速度 */
 #define ANGLE_TEST_DEG       90.0f  /* 输出轴 度 */
 #define ANGLE_TEST_SPD       2.0f   /* 转动速度 rad/s (输出轴) */
@@ -104,24 +129,69 @@ static void rc_test(void)
     rc_sticks_t sk = crsf_get_sticks();  /* 前推为正，-1 ~ +1，失控全 0 */
 
 #if ARM_ENABLE
-    /* 右摇杆点动机械臂末端；失控时摇杆全 0 → 停 */
-    float vx = fabsf(sk.rx) > ARM_JOG_DEADBAND ? sk.rx * ARM_JOG_MAX_MM_S : 0.0f;
-    float vy = fabsf(sk.ry) > ARM_JOG_DEADBAND ? sk.ry * ARM_JOG_MAX_MM_S : 0.0f;
-    arm_jog(vx, vy);
+    /* 使能开关: SW1、SW2 都拨到 2 档 (PC0 / PC2 一侧) 才允许控制机械臂;
+     * 任一不在 2 档或遥控失联 (拨杆返回 -1) → 所有点动清零, 臂停在原地保持。 */
+    int arm_en = (crsf_get_sw1() == 2 && crsf_get_sw2() == 2);
+
+    /* 摇杆点动机械臂末端（末端坐标: x 向前, y 向上, mm/s）:
+     *   右摇杆 前后推 = 末端 x (前推前伸 / 后拉后缩)
+     *   左摇杆 前后推 = 末端 y (前推上升 / 后拉下降)
+     * 方向反了把对应 SIGN 改 -1; 失控时摇杆全 0 → 停, 臂保持在原地。 */
+    float jx = (arm_en && fabsf(sk.ry) > ARM_JOG_DEADBAND) ? ARM_JOG_X_SIGN * sk.ry * ARM_JOG_MAX_MM_S : 0.0f;
+    float jy = (arm_en && fabsf(sk.ly) > ARM_JOG_DEADBAND) ? ARM_JOG_Y_SIGN * sk.ly * ARM_JOG_MAX_MM_S : 0.0f;
+    arm_jog(jx, jy);
 
     /* 按键 2 按住 = 大臂伸出，按键 3 按住 = 缩回；都松开 = 停 */
-    int ext_dir = crsf_get_button(2) - crsf_get_button(3);
+    int ext_dir = arm_en ? (crsf_get_button(2) - crsf_get_button(3)) : 0;
     arm_jog_ext(ext_dir * ARM_EXT_JOG_MM_S);
 
-    /* 按键 1 按下沿：打印示教点 */
+    /* 按键 1 按下沿：打印示教点 (只在使能时) */
     static int last_k1;
-    int k1 = crsf_get_button(1);
+    int k1 = arm_en && crsf_get_button(1);
     if (k1 && !last_k1) arm_teach();
     last_k1 = k1;
 #endif
-    /* 3508 ID1 归 steer_home 管，这里不再用摇杆控制它 */
-    vesc_set_erpm_all(sk.ly * RC_U10_MAX_ERPM);
+    /* 左摇杆前后已给机械臂 y 用，这里不再驱动 VESC（原 rc_test 用 sk.ly 控 VESC 的测试已去掉） */
 }
+
+#if RC_SERVO_ENABLE
+static void servo_rc_poll(uint32_t now)
+{
+    static uint32_t last, last_deg_print;
+    static float deg = -1.0f;
+    static int last_dir;
+    if (deg < 0.0f) {
+        /* 上电在中位，按当前脉宽反推角度 */
+        deg = (float)(servo_get_us() - SERVO_PULSE_MIN_US) * SERVO_DEG_MAX /
+              (float)(SERVO_PULSE_MAX_US - SERVO_PULSE_MIN_US);
+        last = now;
+    }
+    uint32_t dt = now - last;
+    last = now;
+
+    int en  = crsf_is_connected() && crsf_get_sw1() == RC_SERVO_SW1_POS && crsf_get_sw2() == RC_SERVO_SW2_POS;
+    int pos = en && crsf_get_button(RC_SERVO_BTN_POS);
+    int neg = en && crsf_get_button(RC_SERVO_BTN_NEG);
+    int dir = (pos && !neg) ? +1 : (neg && !pos) ? -1 : 0;   /* 两个一起按 = 不动 */
+
+    if (dir != last_dir) {
+        printf("[SERVO] %s  btn%u=%d btn%u=%d  deg %.1f\r\n", en ? "EN " : "OFF",
+               (unsigned)RC_SERVO_BTN_POS, pos, (unsigned)RC_SERVO_BTN_NEG, neg, deg);
+        last_dir = dir;
+    }
+    if (dir == 0 || dt == 0U) return;
+
+    deg += (float)(RC_SERVO_DIR * dir) * RC_SERVO_SPD_DEG_S * (float)dt / 1000.0f;
+    if (deg < 0.0f) deg = 0.0f;
+    if (deg > SERVO_DEG_MAX) deg = SERVO_DEG_MAX;
+    servo_set_deg(deg);
+
+    if (now - last_deg_print >= 200U) {   /* 转动时 5Hz 打印角度 */
+        last_deg_print = now;
+        printf("[SERVO] deg %.1f  us %u\r\n", deg, (unsigned)servo_get_us());
+    }
+}
+#endif
 
 __attribute__((unused)) static void print_motors(void)
 {
@@ -195,7 +265,9 @@ void p1_init(void)
 #if ARM_ENABLE
     arm_init();       /* 机械臂：8010 方案 B 零点，必须在 unitree_init() 之后 */
 #endif
-#if RS_TEST_ENABLE
+#if RS_RC_ENABLE
+    rs_rc_init();     /* 灵足遥控手动正反转（ID1、ID2，SW1/SW2=2 时按键 4 正转 / 按键 5 反转），⚠ 架空 */
+#elif RS_TEST_ENABLE
     rs_test_init();   /* 灵足速度环/角度环测试，⚠ 架空 */
 #else
     rs_init();        /* 灵足 Z 轴（FDCAN3）：⚠ 上电时机构必须在高位，见 robstride.h */
@@ -220,10 +292,15 @@ void p1_1ms(void)
 void p1_loop(uint32_t now)
 {
     static uint32_t last_print, last_rc;
-#if RS_TEST_ENABLE
+#if RS_RC_ENABLE
+    rs_rc_poll(now);  /* 灵足遥控手动正反转：按键/拨杆 → 速度目标，不阻塞 */
+#elif RS_TEST_ENABLE
     rs_test_poll(now);
 #else
     rs_poll(now);     /* 灵足 Z 轴：上电初始化 + 运动到位判断，不阻塞 */
+#endif
+#if RC_SERVO_ENABLE
+    servo_rc_poll(now);   /* 舵机遥控点动：SW 2/1 时按键 1/2 按住转、松开停 */
 #endif
     ui_poll(now);     /* 屏幕按键 + 页面刷新 */
 #if ANGLE_TEST_ENABLE
