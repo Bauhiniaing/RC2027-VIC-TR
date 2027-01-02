@@ -1,7 +1,7 @@
 /**
  * @file  app_chassis.c
  * @brief 【P2 分支专用】舵轮底盘：遥控器 → 解算 → 3508 舵向 + U10 驱动。
- *        舵向光电回正完成后才开始跑。P1 不要改这个文件。
+ *        四轮舵向光电回正（全部结束，允许个别 FAIL）后开始跑。P1 不要改这个文件。
  */
 #include "app_chassis.h"
 #include "steer_home.h"
@@ -18,10 +18,11 @@ void chassis_init(void)
     if (!s_swerve_ok) printf("SwerveAdapter_Init failed!\r\n");
 }
 
-/* 本周期算出的目标本周期就发出去；回正完成前不跑，避免和 steer_home 抢 3508 */
+/* 本周期算出的目标本周期就发出去；四路回正都结束（DONE 或 FAIL）前不跑，避免和 steer_home 抢 3508。
+ * 某一路回正失败（舵机掉线等）也照常开始：那一轮不出力，其他舵轮正常驱动 */
 void chassis_1ms(void)
 {
-    if (s_swerve_ok && steer_home_state() == HOME_DONE) {
+    if (s_swerve_ok && steer_home_all_finished()) {
         if (!s_swerve_started) { SwerveAdapter_Start(); s_swerve_started = 1; }   /* 换成转向用的加速度 */
         Swerve_Update(&s_chassis);
     }

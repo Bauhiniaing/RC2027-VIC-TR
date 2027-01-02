@@ -6,10 +6,11 @@
  *   PHOTO_CH_3      PA0  (PHOTO_EXTI3)
  *   PHOTO_CH_4      PA2  (PHOTO_EXTI4)
  *
- * 每路：下降沿触发，触发瞬间记录时间戳（us）；PHOTO_EXTI_LOCKOUT_MS 内的重复边沿算抖动，
- *       不算有效触发。每路有自己的 edges / hits / hit_us 和回调，互不影响。
+ * 每路：电平翻转即触发（上升沿 + 下降沿都触发），触发瞬间记录时间戳（us）；
+ *       PHOTO_EXTI_LOCKOUT_MS 内的重复边沿算抖动，不算有效触发。
+ *       每路有自己的 edges / hits / hit_us 和回调，互不影响。
  *
- * CubeMX：四个脚 GPIO_EXTIx + Falling edge trigger + Pull-up；
+ * CubeMX：四个脚 GPIO_EXTIx + Rising/Falling edge trigger + Pull-up；
  *          NVIC 开 EXTI line0 / line2 / line[9:5] / line[15:10]。
  * 接线：NPN 光电门，挡光时把引脚拉低（5V 供电，共地）。
  */
@@ -18,7 +19,7 @@
 
 #include <stdint.h>
 
-#define PHOTO_ACTIVE_LOW      1   /* 1 = 挡住时低电平（NPN）；PNP 改 0，CubeMX 也要改成上升沿 + 下拉 */
+#define PHOTO_ACTIVE_LOW      1   /* 1 = 挡住时低电平（NPN）；PNP 改 0（只影响 photo_raw 电平判断，触发已是双沿） */
 #define PHOTO_EXTI_LOCKOUT_MS 20  /* 每路有效触发后 20ms 内的边沿算抖动 */
 
 typedef enum {

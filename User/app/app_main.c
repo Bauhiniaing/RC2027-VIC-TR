@@ -20,6 +20,7 @@
 #include "vesc.h"
 #include "unitree_motor.h"
 #include "steer_home.h"
+#include "steer_test.h"
 #include "bsp_servo.h"
 #include "DM_Motor.h"
 #include "arm.h"
@@ -29,6 +30,7 @@
 #include "lcd.h"
 
 #define TLM_PERIOD_MS   500  /* 回传遥控器 2Hz */
+#define IMU_ENABLE      0    /* 陀螺仪开关：0 = 关闭（不初始化串口、不解析，场地系/航向保持也不生效） */
 
 extern TIM_HandleTypeDef htim6;  /* CubeMX 生成在 main.c，1kHz 控制定时器 */
 
@@ -39,7 +41,9 @@ void app_init(void)
     crsf_init();      /* ELRS 接收机：UART7 PE7/PE8 */
     photo_init();     /* 光电 4 路 EXTI：PE13 / PE9 / PA0 / PA2 */
     servo_init();     /* 舵机 PWM：TIM1_CH2 PA9，上电给中位 */
+#if IMU_ENABLE
     imu_init();       /* HiPNUC 陀螺仪：USART10，见 User/imu/imu_uart.h */
+#endif
     bsp_fdcan_init();
     int err = dji_motor_init();
     motor_ctrl_init();
@@ -56,8 +60,11 @@ void app_init(void)
     }
 
     p1_post_init();       /* VOFA + 上电测试 */
-    steer_home_start();   /* 3508 ID1 上电回正（光电 PHOTO_CH_STEER = PE13），见 steer_home.h */
+    steer_home_start();   /* 四路 3508 上电回正：ID1~4 ↔ 光电 PE13/PE9/PA0/PA2，见 steer_home.h */
     chassis_init();       /* 舵轮底盘 */
+#if STEER_TEST_ENABLE
+    steer_test_init();    /* 舵向角度测试模式（此时底盘不驱动，只用屏幕五向键调角） */
+#endif
     s_ready = 1;
 
     if (HAL_TIM_Base_Start_IT(&htim6) != HAL_OK) {
@@ -70,7 +77,9 @@ void app_init(void)
 void app_1ms_tick(void)
 {
     if (!s_ready) return;
-    chassis_1ms();        /* 必须在 motor_ctrl_update / vesc_update 之前 */
+#if !STEER_TEST_ENABLE
+    chassis_1ms();        /* 必须在 motor_ctrl_update / vesc_update 之前；测试模式下底盘不驱动 */
+#endif
     motor_ctrl_update();
     vesc_update();
     unitree_tick_1ms();
@@ -287,8 +296,13 @@ void app_loop(void)
     static uint8_t tlm_slot;
     uint32_t now = HAL_GetTick();
 
+#if IMU_ENABLE
     imu_poll();           /* 串口字节交给解码器，越勤越好 */
+#endif
     steer_home_poll();
+#if STEER_TEST_ENABLE
+    steer_test_poll(now);
+#endif
 
     p1_loop(now);
     // LCD_ShowChinese(84, 100, (const char *)"张佳歆小乐乐", WHITE, BLACK, 16, 0);

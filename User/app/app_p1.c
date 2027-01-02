@@ -62,6 +62,9 @@
  *     按住按键 1 = 角度增大，按住按键 2 = 角度减小，松开停在当前位置（按住转、松开停）。
  *     两个一起按 / 拨杆不在 2 1 / 失控 → 不动。按键 3/4 给灵足电机 (rs_rc.h), 不冲突。0 = 关 */
 #define RC_SERVO_ENABLE      1
+ *     两个一起按 / 拨杆不在 2 1 / 失控 → 不动。和机械臂 (SW 2 2 时用按键 1/2/3)、
+ *     灵足电机 (SW 2 2 时用按键 4/5) 档位不同，不冲突。0 = 关 */
+#define RC_SERVO_ENABLE      0     /* 底盘测试阶段关闭 */
 #define RC_SERVO_SW1_POS     2        /* 拨杆 1 档位 */
 #define RC_SERVO_SW2_POS     1        /* 拨杆 2 档位 (该档机械臂锁住, 按键 1/2 舵机, 3/4 灵足) */
 #define RC_SERVO_BTN_POS     1        /* 按住 = 角度增大（往 180°） */
@@ -75,11 +78,11 @@
  *     (按键 1/2 在该档给舵机；SW2=2 是机械臂关节点动, 用按键 2/3/5/6；SW2=0 无功能)
  *     这时 rs_test 和 Z 轴驱动都不运行（三者都用 ID1/ID2 或 ID2）。0 = 关。
  * ⚠ 先架空！测完改回 0 */
-#define RS_RC_ENABLE         1
+#define RS_RC_ENABLE         0     /* 底盘测试阶段关闭 */
 
 /* ---------------- 灵足速度环 / 角度环测试（见 rs_test.h） ----------------
  * 1 = 上电后 ID1、ID2 先跑速度环（±5 rad/s），再跑角度环（0 → +360° → 0 → -360° → 0），
- *     串口每段打印一行 [RS-TEST]；这时 Z 轴驱动不运行。0 = 关，正常跑 Z 轴。
+ *     串口每段打印一行 [RS-TEST]；这时 Z 轴驱动不运行。0 = 关。
  * ⚠ 先架空！测完改回 0 */
 #define RS_TEST_ENABLE       0   /* 开了 RS_RC_ENABLE 时必须为 0 */
 
@@ -332,6 +335,9 @@ static void arm_move_test_poll(uint32_t now)
     /* phase 4: 序列完成, 保持 (状态继续由 arm_print 每 500ms 打印) */
 }
 #endif
+/* ---------------- 灵足 Z 轴（robstride.c，FDCAN3 ID2） ----------------
+ * 1 = 正常跑 Z 轴；0 = 关闭（不初始化、不使能、不通信）。底盘测试阶段先关掉 */
+#define RS_Z_ENABLE          0
 
 /* ---------------- 机械臂 (见 arm.h) ----------------
  * 1 = 启用：串口每 500ms 打印一行 [ARM]/[ARM-CAL]（代替电机状态表）；
@@ -344,6 +350,8 @@ static void arm_move_test_poll(uint32_t now)
  * arm.c 里 ARM_CALIBRATED = 0 时臂不会动，只打印标定数据。⚠ 第一次动先在空旷处、速度调小 */
 #define ARM_ENABLE           1
 #define ARM_JOG_MAX_MM_S     80.0f   /* 已停用: 原末端点动速度 */
+#define ARM_ENABLE           0     /* 底盘测试阶段关闭 */
+#define ARM_JOG_MAX_MM_S     80.0f   /* 摇杆推满时末端速度 */
 #define ARM_JOG_DEADBAND     0.08f
 #define ARM_JOG_X_SIGN       (+1)    /* 已停用 */
 #define ARM_JOG_Y_SIGN       (+1)    /* 已停用 */
@@ -383,6 +391,7 @@ static void test_start(void)
 #define RC_TEST_PERIOD_MS   10       /* 100Hz 更新目标值 */
 #define RC_U10_MAX_ERPM     10000.0f /* 左摇杆推满时 U10 的电转速 ERPM（VESC 斜坡 10000 ERPM/s） */
 
+#if RC_TEST_ENABLE
 static void rc_test(void)
 {
     rc_sticks_t sk = crsf_get_sticks();  /* 前推为正，-1 ~ +1，失控全 0 */
@@ -440,6 +449,7 @@ static void rc_test(void)
 #endif
     /* 摇杆只给机械臂和舵机用，这里不驱动 VESC */
 }
+#endif /* RC_TEST_ENABLE */
 
 #if RC_SERVO_ENABLE
 static void servo_rc_poll(uint32_t now)
@@ -556,7 +566,7 @@ void p1_init(void)
     rs_rc_init();     /* 灵足遥控手动正反转（ID1、ID2，SW1/SW2=2 时按键 4 正转 / 按键 5 反转），⚠ 架空 */
 #elif RS_TEST_ENABLE
     rs_test_init();   /* 灵足速度环/角度环测试，⚠ 架空 */
-#else
+#elif RS_Z_ENABLE
     rs_init();        /* 灵足 Z 轴（FDCAN3）：⚠ 上电时机构必须在高位，见 robstride.h */
 #endif
     LCD_Init();
@@ -583,7 +593,7 @@ void p1_loop(uint32_t now)
     rs_rc_poll(now);  /* 灵足遥控手动正反转：按键/拨杆 → 速度目标，不阻塞 */
 #elif RS_TEST_ENABLE
     rs_test_poll(now);
-#else
+#elif RS_Z_ENABLE
     rs_poll(now);     /* 灵足 Z 轴：上电初始化 + 运动到位判断，不阻塞 */
 #endif
 #if RC_SERVO_ENABLE
