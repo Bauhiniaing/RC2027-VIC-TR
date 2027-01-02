@@ -19,6 +19,7 @@
 #include "DM_Motor.h"
 #include "unitree_motor.h"
 #include "steer_home.h"
+#include "steer_test.h"
 #include "arm.h"
 #include "app_chassis.h"
 #include "vesc.h"
@@ -76,11 +77,11 @@ static void row(int i, uint16_t fc, const char *fmt, ...)
     LCD_ShowString(UI_X, (uint16_t)(UI_BODY_Y + i * UI_ROW_H), (const uint8_t *)buf, fc, BLACK, UI_FONT, 0);
 }
 
-static void draw_header(uint32_t now)
+static void draw_header_title(const char *title, uint32_t now)
 {
     uint32_t t = now / 1000;
     char buf[UI_COLS + 16];
-    snprintf(buf, sizeof(buf), "[%s]", k_title[s_page]);
+    snprintf(buf, sizeof(buf), "[%s]", title);
     int n = (int)strlen(buf);
     /* 右侧运行时间 */
     char up[16];
@@ -91,6 +92,17 @@ static void draw_header(uint32_t now)
     memcpy(buf + UI_COLS - un, up, (size_t)un);
     buf[UI_COLS] = '\0';
     LCD_ShowString(UI_X, UI_HEAD_Y + 1, (const uint8_t *)buf, WHITE, C_HEAD_BG, UI_FONT, 0);
+}
+#if STEER_TEST_ENABLE
+#define UI_UNUSED __attribute__((unused))   /* 测试模式下这些页面不显示，代码保留方便切回 */
+#else
+#define UI_UNUSED
+#endif
+
+
+static UI_UNUSED void draw_header(uint32_t now)
+{
+    draw_header_title(k_title[s_page], now);
 }
 
 /* 底部页签：当前页反色 */
@@ -108,7 +120,7 @@ static void draw_frame(void)
 {
     LCD_Fill(0, 0, LCD_W, LCD_H, BLACK);
     LCD_Fill(0, 0, LCD_W, 18, C_HEAD_BG);
-    draw_footer();
+    if (!STEER_TEST_ENABLE) draw_footer();   /* 测试模式没有页签（只有一页） */
 }
 
 /* ---------------------------------------------------------------- 状态汇总小工具 */
@@ -226,14 +238,14 @@ static void z_row(int i, const char *label)
     }
 }
 
-static uint16_t steer_color(void)
+static uint16_t steer_color(uint8_t w)
 {
-    steer_home_state_t s = steer_home_state();
+    steer_home_state_t s = steer_home_state(w);
     return s == HOME_DONE ? C_OK : s == HOME_FAIL ? C_BAD : C_WARN;
 }
 
 /* ---------------------------------------------------------------- 中键：总览 */
-static void page_summary(uint32_t now)
+static UI_UNUSED void page_summary(uint32_t now)
 {
     int on, tot;
 
@@ -269,12 +281,22 @@ static void page_summary(uint32_t now)
     uint8_t p2 = photo_raw(PHOTO_CH_3),     p3 = photo_raw(PHOTO_CH_4);
     row(6, (p0 || p1 || p2 || p3) ? C_WARN : C_TXT, "PHOTO 13:%d 9:%d 0:%d 2:%d", p0, p1, p2, p3);
 
-    if (steer_home_state() == HOME_DONE)
-        row(7, C_OK, "STEER  DONE %+7.1f", steer_get_angle());
-    else if (steer_home_state() == HOME_FAIL)
-        row(7, C_BAD, "STEER  FAIL %u", steer_home_fail_code());
-    else
-        row(7, C_WARN, "STEER  %s", steer_home_state_name());
+    {
+        uint8_t ok = steer_home_ok_count();
+        int first_fail = -1;
+        for (uint8_t w = 0; w < STEER_WHEEL_NUM; w++) {
+            if (steer_home_state(w) == HOME_FAIL) { first_fail = w; break; }
+        }
+        if (ok == STEER_WHEEL_NUM)
+            row(7, C_OK, "STEER  %u/%u DONE", ok, (unsigned)STEER_WHEEL_NUM);
+        else if (steer_home_waiting_trigger())
+            row(7, C_WARN, "STEER  %u/%u press B1", steer_home_found_count(), (unsigned)STEER_WHEEL_NUM);
+        else if (first_fail >= 0)
+            row(7, C_BAD, "STEER  %u/%u FAIL W%u c%u", ok, (unsigned)STEER_WHEEL_NUM,
+                (unsigned)(first_fail + 1), steer_home_fail_code((uint8_t)first_fail));
+        else
+            row(7, C_WARN, "STEER  %u/%u homing..", ok, (unsigned)STEER_WHEEL_NUM);
+    }
 
     if (arm_state() == ARM_FAULT)
         row(8, C_BAD, "ARM    FAULT %s", arm_fault_name(arm_fault()));
@@ -291,7 +313,7 @@ static void page_summary(uint32_t now)
 }
 
 /* ---------------------------------------------------------------- 上键：遥控器 */
-static void page_rc(uint32_t now)
+static UI_UNUSED void page_rc(uint32_t now)
 {
     (void)now;
     const crsf_link_t *lk = crsf_get_link();
@@ -319,7 +341,7 @@ static void page_rc(uint32_t now)
 }
 
 /* ---------------------------------------------------------------- 下键：电机 */
-static void page_motor(uint32_t now)
+static UI_UNUSED void page_motor(uint32_t now)
 {
     int r = 0;
 
@@ -388,7 +410,7 @@ static void page_motor(uint32_t now)
 }
 
 /* ---------------------------------------------------------------- 左键：传感器 */
-static void page_sensor(uint32_t now)
+static UI_UNUSED void page_sensor(uint32_t now)
 {
     (void)now;
     const imu_stat_t *is = imu_get_stat();
@@ -416,47 +438,39 @@ static void page_sensor(uint32_t now)
 }
 
 /* ---------------------------------------------------------------- 右键：机构 */
-static void page_mech(uint32_t now)
+static UI_UNUSED void page_mech(uint32_t now)
 {
     (void)now;
-    /* 舵向回正 */
-    steer_home_state_t hs = steer_home_state();
-    if (hs == HOME_FAIL) {
-        static const char *const k_fail[] = { "?", "motor offline", "no photo", "return timeout" };
-        uint8_t c = steer_home_fail_code();
-        row(0, C_BAD, "STEER  FAIL %u %s", c, c <= 3 ? k_fail[c] : "?");
-    } else {
-        row(0, steer_color(), "STEER  %s", steer_home_state_name());
-    }
-    row(1, hs == HOME_DONE ? C_TXT : C_DIM, "  angle %+8.2f deg", steer_get_angle());
-
-    const steer_test_t *t = steer_test_get();
-    if (t->runs == 0)
-        row(2, C_DIM, "  360 test: not run");
-    else
-        row(2, t->busy ? C_WARN : C_TXT, "  360 test #%lu %s", (unsigned long)t->runs, t->busy ? "running" : "done");
-    if (t->runs && !t->busy) {
-        if (t->hit) row(3, CYAN, "  photo %+6.2f  stop %+6.2f", t->err_photo, t->err_stop);
-        else        row(3, C_BAD, "  photo --      stop %+6.2f", t->err_stop);
-    } else {
-        row(3, C_DIM, "");
+    /* 舵向回正：4 路各一行（ID1~4 = 3508 ID1~4，各自配 VESC 31~34 + 光电 PE13/PE9/PA0/PA2） */
+    for (uint8_t w = 0; w < STEER_WHEEL_NUM; w++) {
+        steer_home_state_t hs = steer_home_state(w);
+        if (hs == HOME_FAIL) {
+            static const char *const k_fail[] = { "?", "offline", "no photo", "ret timeout" };
+            uint8_t c = steer_home_fail_code(w);
+            row(w, C_BAD, "ID%u   FAIL %u %s", (unsigned)(w + 1), c, c <= 3 ? k_fail[c] : "?");
+        } else if (hs == HOME_DONE) {
+            row(w, C_OK, "ID%u   DONE %+8.2f deg", (unsigned)(w + 1), steer_get_angle(w));
+        } else {
+            row(w, steer_color(w), "ID%u   %s", (unsigned)(w + 1), steer_home_state_name(w));
+        }
     }
 
     /* 底盘：一句话诊断 + 显示轮舵角 + VESC 驱动 set/fb
-     *   WAIT HOME / NO 3508 w1 / NO VESC FB w1 / SW1=x need 2 / RC LOST / RUN ROBOT / FAULT fXX */
+     *   WAIT HOME / SW1=x need 2 / RC LOST / RUN ROBOT / FAULT fXX */
     {
         char d[24];
         int lv = app_swerve_diag(d, sizeof(d));
         row(4, lv == 0 ? C_OK : lv == 1 ? C_WARN : C_BAD, "CHASS  %s", d);
         float tg, ms;
         app_swerve_wheel_deg(&tg, &ms);
-        row(5, hs == HOME_DONE ? CYAN : C_DIM, "  wheel tgt %+6.1f  meas %+6.1f", tg, ms);
+        row(5, steer_home_all_done() ? CYAN : C_DIM, "  wheel tgt %+6.1f  meas %+6.1f", tg, ms);
         float fb;
-        uint8_t vi = (uint8_t)VESC_U10_2;
+        uint8_t vi = (uint8_t)VESC_U10_1;   /* 轮位 1（右前）= 组 0 = ID1 + VESC 31 */
+        uint8_t vid = vesc_ctrl_id(vi);
         if (vesc_get_erpm(vi, &fb))
-            row(6, C_OK, "  V32 set %+7.0f fb %+7.0f", vesc_get_out_erpm(vi), fb);
+            row(6, C_OK, "  V%u set %+7.0f fb %+7.0f", (unsigned)vid, vesc_get_out_erpm(vi), fb);
         else
-            row(6, C_WARN, "  V32 set %+7.0f fb --", vesc_get_out_erpm(vi));
+            row(6, C_WARN, "  V%u set %+7.0f fb --", (unsigned)vid, vesc_get_out_erpm(vi));
     }
 
     /* 机械臂 */
@@ -497,10 +511,73 @@ static void page_mech(uint32_t now)
     }
 }
 
+/* ---------------------------------------------------------------- 测试模式：舵向角度（STEER_TEST_ENABLE） */
+#if STEER_TEST_ENABLE
+static void page_steer_test(uint32_t now)
+{
+    (void)now;
+    uint8_t sel = steer_test_sel();
+    uint8_t step = steer_test_step();
+
+    row(0, CYAN, "step %2u deg  U/D whl L/R +/-", (unsigned)step);
+    for (uint8_t w = 0; w < STEER_WHEEL_NUM; w++) {
+        steer_home_state_t hs = steer_home_state(w);
+        const char *tag = (w == sel) ? ">" : " ";
+        if (hs == HOME_FAIL) {
+            static const char *const k_fail[] = { "?", "offline", "no photo", "ret timeout" };
+            uint8_t c = steer_home_fail_code(w);
+            row(1 + w, C_BAD, "%sW%u FAIL %u %s", tag, (unsigned)(w + 1), c, c <= 3 ? k_fail[c] : "?");
+        } else if (hs == HOME_DONE) {
+            row(1 + w, (w == sel) ? GREEN : C_TXT, "%sW%u cur %+7.2f tgt %+7.1f", tag,
+                (unsigned)(w + 1), steer_get_angle(w), steer_test_target(w));
+        } else {
+            row(1 + w, C_WARN, "%sW%u %s", tag, (unsigned)(w + 1), steer_home_state_name(w));
+        }
+    }
+    if (steer_home_waiting_trigger())
+        row(5, C_WARN, "FOUND %u/%u: press BTN1 to home", steer_home_found_count(), (unsigned)STEER_WHEEL_NUM);
+    else
+        row(5, C_TXT, "%s", steer_test_msg());
+
+    /* 遥控器（ELRS / CRSF）状态：LOST 看 rx 字节数，一直 0 = 接收机没接上/波特率不对 */
+    const crsf_link_t *lk = crsf_get_link();
+    const crsf_stat_t *st = crsf_get_stat();
+    if (crsf_is_connected())
+        row(6, C_OK, "RC OK  LQ%3u%% -%udBm SW%d/%d", lk->up_lq, lk->up_rssi1,
+            crsf_get_sw1(), crsf_get_sw2());
+    else
+        row(6, C_BAD, "RC LOST  SW%d/%d  UART7", crsf_get_sw1(), crsf_get_sw2());
+    row(7, (st->crc_err || st->uart_err) ? C_WARN : C_TXT, "RC rx%-6lu ok%-6lu c%-4lu e%lu",
+        (unsigned long)st->rx_bytes, (unsigned long)st->frames_ok,
+        (unsigned long)st->crc_err, (unsigned long)st->uart_err);
+
+    uint8_t p0 = photo_raw(PHOTO_CH_STEER), p1 = photo_raw(PHOTO_CH_2);
+    uint8_t p2 = photo_raw(PHOTO_CH_3),     p3 = photo_raw(PHOTO_CH_4);
+    row(8, (p0 || p1 || p2 || p3) ? C_WARN : C_TXT, "PHOTO 13:%d 9:%d 0:%d 2:%d", p0, p1, p2, p3);
+
+    if (sel < STEER_WHEEL_NUM) {
+        int m = steer_home_motor(sel);
+        float raw = (m >= 0) ? dji_motor_get(m)->out_angle_deg : 0.0f;
+        row(9,  CYAN, "zero W%u %+9.2f", (unsigned)(sel + 1), steer_home_zero_deg(sel));
+        row(10, CYAN, "raw  W%u %+9.2f", (unsigned)(sel + 1), raw);
+    } else {
+        row(9,  C_DIM, "");
+        row(10, C_DIM, "");
+    }
+    rc_sticks_t sk = crsf_get_sticks();
+    row(11, C_DIM, "L%+.2f %+.2f R%+.2f %+.2f", sk.lx, sk.ly, sk.rx, sk.ry);
+}
+#endif
+
 /* ---------------------------------------------------------------- 入口 */
 
 static void draw_page(uint32_t now)
 {
+#if STEER_TEST_ENABLE
+    draw_header_title("STEER TEST", now);
+    page_steer_test(now);
+    return;
+#else
     draw_header(now);
     switch (s_page) {
     case PAGE_SUM:    page_summary(now); break;
@@ -510,9 +587,10 @@ static void draw_page(uint32_t now)
     case PAGE_MECH:   page_mech(now);    break;
     default: break;
     }
+#endif
 }
 
-static void set_page(ui_page_t p, uint32_t now)
+static UI_UNUSED void set_page(ui_page_t p, uint32_t now)
 {
     if (p == s_page) return;
     s_page = p;
@@ -534,9 +612,13 @@ void ui_poll(uint32_t now)
         lcd_key_poll();
         lcd_key_evt_t e;
         while (lcd_key_get_event(&e)) {
+#if STEER_TEST_ENABLE
+            steer_test_on_key(e);   /* 测试模式：五向键全部给舵向调角用，不切页 */
+#else
             /* 只认短按（松手时）切页；长按、连发留给以后调参用 */
             if (e.type == LCD_KEY_CLICK && e.key > LCD_KEY_NONE && e.key < LCD_KEY_NUM)
                 set_page((ui_page_t)(e.key - LCD_KEY_MID), now);
+#endif
         }
     }
     if (now - s_last_draw >= UI_REFRESH_MS) {

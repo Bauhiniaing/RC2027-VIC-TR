@@ -141,10 +141,11 @@ int main(void)
   MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
   app_init();
-  FDCAN3_Filter_Init();   /* 达妙接收回调挂到 FDCAN3, 必须在 app_init()(bsp_fdcan_init) 之后 */
-  DM_Motor_AllInit();     /* 按 DM_Motor.c 里的 {ID, 型号} 表登记电机 */
-  // vesc_set_erpm_all(VESC_TEST_ERPM);  /* VESC 慢速测试；现在由 app_main.c 的 rc_test() 用左摇杆控制 */
-  //vesc_set_erpm(VESC_U10_2, 1000.0f);  /* 设置第一个 VESC 的 ERPM */
+  /* 底盘测试阶段：达妙（FDCAN3）和 VESC 单独测试都关掉，所有电机只由舵轮底盘 / steer_home 控制 */
+  // FDCAN3_Filter_Init();   /* 达妙接收回调挂到 FDCAN3, 必须在 app_init()(bsp_fdcan_init) 之后 */
+  // DM_Motor_AllInit();     /* 按 DM_Motor.c 里的 {ID, 型号} 表登记电机 */
+  // vesc_set_erpm_all(5000);  /* VESC 慢速测试；现在由 app_main.c 的 rc_test() 用左摇杆控制 */
+  // vesc_set_erpm(VESC_U10_3, 1000.0f);  /* 设置第一个 VESC 的 ERPM */
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -154,7 +155,7 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     app_loop();
-    DM_Motor_Task();
+    // DM_Motor_Task();     /* 达妙电机已关闭 */
   }
   /* USER CODE END 3 */
 }
@@ -779,19 +780,19 @@ static void MX_GPIO_Init(void)
 
   /*Configure GPIO pins : PHOTO_EXTI3_Pin PHOTO_EXTI4_Pin */
   GPIO_InitStruct.Pin = PHOTO_EXTI3_Pin|PHOTO_EXTI4_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING_FALLING;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /*Configure GPIO pin : PHOTO_EXTI2_Pin */
   GPIO_InitStruct.Pin = PHOTO_EXTI2_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING_FALLING;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(PHOTO_EXTI2_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pin : PHOTO_EXTI_Pin */
   GPIO_InitStruct.Pin = PHOTO_EXTI_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING_FALLING;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(PHOTO_EXTI_GPIO_Port, &GPIO_InitStruct);
 

@@ -7,10 +7,13 @@
 /* ---------------- 默认参数（转子单位，来自 F4 Motor_PID_Init） ---------------- */
 
 static const motor_pid_param_t k_default[DJI_TYPE_NUM] = {
-    /* 3508：F4 里没有调过，先用 2006 的参数，上电后必须重新调！ */
+    /* 3508：F4 里没有调过，原先借用 2006 参数；舵向力气调大：
+     *   speed.kp 1000→1500（动态响应更硬）、ki 6→8、max_iout 2000→6000（静态保持力矩 ×3）；
+     *   pos.kp 0.2→0.3（位置误差修正更快）。max_out 16384 已是协议满量程（±20A）。
+     *   转向抖动/嗡嗡响就把 speed.kp、pos.kp 往回降 */
     [DJI_M3508] = {
-        .speed = { .kp = 1000.0f, .ki = 6.0f, .kd = 0.0f, .max_out = 16384.0f, .max_iout = 2000.0f },
-        .pos   = { .kp = 0.2f, .ki = 0.0f, .kd = 0.006f, .max_out = 400.0f, .max_dout = 100.0f },
+        .speed = { .kp = 1500.0f, .ki = 8.0f, .kd = 0.0f, .max_out = 16384.0f, .max_iout = 6000.0f },
+        .pos   = { .kp = 0.3f, .ki = 0.0f, .kd = 0.006f, .max_out = 400.0f, .max_dout = 100.0f },
     },
     /* 2006：F4 PID_2006 = {1000, 6, 0, 0.2, 0, 0.006}，max_out = {10000, 400}，max_I_D = {2000, 100} */
     [DJI_M2006] = {

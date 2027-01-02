@@ -60,6 +60,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/app/vofa.c
     User/app/ui_lcd.c
     User/app/steer_home.c
+    User/app/steer_test.c
     User/app/arm_kin.c
     User/app/arm.c
     User/control/pid.c

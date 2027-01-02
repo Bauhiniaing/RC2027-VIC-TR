@@ -5,10 +5,17 @@
  *  swerve_chassis / swerve_kinematics 本身不依赖硬件；这一层是唯一知道
  *  电机、CAN、HAL、遥控器、陀螺仪的地方。换电机只改 swerve_hw_adapter.c 里的映射和换算。
  *
- *  ---- 单轮模式（只有一个舵轮时） ----
- *  SWERVE_REAL_MASK 里没置位的轮子是「虚拟轮」：设多少角度/速度就读回多少，永远在线。
- *  底盘照常进入 READY，真实那个轮子收到的指令和装上整车后完全一样。
- *  整车装好后把 SWERVE_REAL_MASK 改成 0x0F，补全 .c 里的电机映射即可。
+ *  ---- 四轮全部上线 ----
+ *  组 g = 0~3 一一对应：3508 ID(g+1) 舵向 + VESC Controller ID(31+g) 驱动 + 光电 g
+ *  （PE13 / PE9 / PA0 / PA2，见 steer_home.c）。SWERVE_REAL_MASK = 0x0F。
+ *  装车角位（见 .c 的 k_wheel_group）：左前=组1(ID2)、右前=组0(ID1)、右后=组2(ID3)、左后=组3(ID4)。
+ *
+ *  ---- 掉线保护已关闭 ----
+ *  hw.steer[].is_online / hw.drive[].is_online 留 NULL（视为始终在线），底盘不会因为某个
+ *  电机掉线整体进 FAULT。某一个舵机掉线（回正时 3s 没反馈 → 该路 FAIL）只影响它自己：
+ *  这一路的舵向不给指令、驱动给 0，其余 3 个舵轮照常转向、驱动。
+ *
+ *  SWERVE_REAL_MASK 里没置位的轮子是「虚拟轮」：设多少角度/速度就读回多少，不碰任何电机。
  *
  *  ---- 遥控器（ELRS），只用一个拨杆 ----
  *    SW1 拨到 SWERVE_RC_SW1_ON 档 = 遥控接管；其他档 / 失控 = 刹停
@@ -33,31 +40,34 @@
 #include "swerve_chassis.h"
 
 /* ---- 哪些轮位是真实的（bit i = 轮位 i）。轮位：0 左前、1 右前、2 右后、3 左后 ----
- * 现在只有一个舵轮，装在右前 → 只置 bit1。整车装好改成 0x0F */
-#define SWERVE_REAL_MASK        (1u << 1)
+ * 四个舵轮全部上线（轮位 → 3508/VESC/光电的对应见 .c 的 k_wheel_group） */
+#define SWERVE_REAL_MASK        0x0Fu
 /* LCD 上显示哪个轮子的目标/实际舵角 */
 #define SWERVE_LCD_WHEEL        1
 
 /* ---- TODO：实测后填写 ---- */
-#define SWERVE_WHEEL_RADIUS_M   0.05f    /* 轮子半径 m（轮缘到轴心） */
+#define SWERVE_WHEEL_RADIUS_M   0.054f   /* 轮子半径 m（轮缘到轴心）；直径 108 mm */
 #define SWERVE_DRIVE_GEAR       1.0f     /* 驱动减速比：电机转 / 轮转。直驱填 1 */
 #define SWERVE_WHEELBASE_M      0.50f    /* 前后轮距 m（整车出来后改） */
 #define SWERVE_TRACK_M          0.50f    /* 左右轮距 m（整车出来后改） */
-#define SWERVE_STEER_MAX_RPM    60.0f    /* 舵向转动限速，输出轴 rpm（60 = 360°/s） */
-#define SWERVE_STEER_ACCEL      200.0f   /* 舵向加速度上限，输出轴 rpm/s。
+#define SWERVE_STEER_MAX_RPM    30.0f    /* 舵向转动限速，输出轴 rpm（30 = 180°/s） */
+#define SWERVE_STEER_ACCEL      100.0f   /* 舵向加速度上限，输出轴 rpm/s。
                                             转 90° 用时：600→0.33s  200→0.55s  100→0.77s  50→1.1s
                                             嫌转向快/硬就调小，嫌跟不上摇杆就调大 */
 
 /* ---- 速度上限（先小后大，确认方向都对再加） ---- */
-#define SWERVE_MAX_V_MPS        0.3f     /* 摇杆推满时的平移速度 m/s */
-#define SWERVE_MAX_W_RADPS      1.0f     /* 摇杆推满时的旋转速度 rad/s（≈57°/s） */
-#define SWERVE_MAX_ACCEL        3.0f     /* 平移加速度上限 m/s²，实际会再被 VESC 斜坡限制，见 .c */
+#define SWERVE_MAX_V_MPS        0.10f    /* 摇杆推满时的平移速度 m/s */
+#define SWERVE_MAX_W_RADPS      0.3f     /* 摇杆推满时的旋转速度 rad/s（≈17°/s） */
+#define SWERVE_MAX_ACCEL        1.0f     /* 平移加速度上限 m/s²，实际会再被 VESC 斜坡限制，见 .c */
 
 /* ---- 驱动是否依赖 VESC 状态帧反馈 ----
- * 1：要求 VESC Tool 里打开 CAN Status 1（≥50Hz）。收不到反馈 = 驱动掉线，底盘停在 INIT 不动。
- * 0：不看反馈。驱动永远视为在线，实际轮速按「发出去的指令」算。
- *    适合还没打开状态帧时先开起来；代价是 U10 断线检测不到、里程计不准。 */
+ * 1：用 VESC Tool 打开 CAN Status 1（≥50Hz）后读真实轮速（里程计 / 显示用）。
+ *    掉线保护已关闭：收不到反馈不会挡住底盘，只是这一路轮速读成 0。
+ * 0：不看反馈。实际轮速按「发出去的指令」算。 */
 #define SWERVE_DRIVE_USE_FB     1
+
+/* ---- 陀螺仪：0 = 关闭（场地系 / 航向保持 / ZeroYaw 都不用，hw.imu 留空） ---- */
+#define SWERVE_IMU_ENABLE       0
 
 /* ---- 遥控器 ---- */
 #define SWERVE_RC_SW1_ON        2        /* SW1 在这一档才接管（2 = 拨到 PC0 一侧） */
@@ -75,7 +85,7 @@
  * 车在平移、右摇杆没推时，锁住当前车头朝向：车被撞偏 / 走直线跑偏时自动转回来。
  * 推右摇杆旋转期间不管；松开右摇杆的那一刻记下新朝向；车停下时不纠正（原地不会自己转）。
  * 陀螺仪离线时自动关闭。⚠ 打开前先确认 SWERVE_IMU_YAW_SIGN 对了，反了车会越纠越偏（被 MAX_WZ 限住） */
-#define SWERVE_HDG_HOLD_ENABLE  1
+#define SWERVE_HDG_HOLD_ENABLE  0        /* 陀螺仪先关掉，航向保持也关（陀螺仪打开后改回 1） */
 #define SWERVE_HDG_KP           2.0f     /* 偏 1 rad 给多少 rad/s 修正（2.0：偏 10° 修正 0.35 rad/s） */
 #define SWERVE_HDG_KD           0.05f    /* 用陀螺仪角速度做阻尼，修正来回摆就加大，0 = 不用 */
 #define SWERVE_HDG_MAX_WZ       0.5f     /* 修正角速度上限 rad/s */
