@@ -136,14 +136,14 @@ static void tlm_send_arm(void)
     }
     if (st == 'F') {
         snprintf(buf, sizeof(buf), "A F%d", (int)arm_fault());
-    } else if (arm_get_joint(&q1, &q2) == 0 && arm_get_ext(&ext) == 0) {
+    } else if (arm_get_joint(&q1, &q2) == 0 && arm_get_ext(&ext) == 0) { 
         snprintf(buf, sizeof(buf), "A %c %d %d %d", st, rnd_int(q1), rnd_int(q2), rnd_int(ext));
     } else {
         snprintf(buf, sizeof(buf), "A %c --", st);
     }
     crsf_send_flight_mode(buf);
 }
-
+ 
 /* IMU 姿态：标准 0x1E attitude 帧，弧度 */
 static void tlm_send_attitude(void)
 {

@@ -79,6 +79,8 @@ void Error_Handler(void);
 #define LCD_RES_GPIO_Port GPIOB
 #define LCD_DC_Pin GPIO_PIN_10
 #define LCD_DC_GPIO_Port GPIOD
+#define VALVE_Pin GPIO_PIN_10
+#define VALVE_GPIO_Port GPIOA
 
 /* USER CODE BEGIN Private defines */
 

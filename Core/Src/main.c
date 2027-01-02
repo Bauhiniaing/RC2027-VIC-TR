@@ -777,23 +777,20 @@ static void MX_GPIO_Init(void)
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(LCD_DC_GPIO_Port, LCD_DC_Pin, GPIO_PIN_SET);
 
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(VALVE_GPIO_Port, VALVE_Pin, GPIO_PIN_RESET);
+
   /*Configure GPIO pins : PHOTO_EXTI3_Pin PHOTO_EXTI4_Pin */
   GPIO_InitStruct.Pin = PHOTO_EXTI3_Pin|PHOTO_EXTI4_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : PHOTO_EXTI2_Pin */
-  GPIO_InitStruct.Pin = PHOTO_EXTI2_Pin;
+  /*Configure GPIO pins : PHOTO_EXTI2_Pin PHOTO_EXTI_Pin */
+  GPIO_InitStruct.Pin = PHOTO_EXTI2_Pin|PHOTO_EXTI_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
-  HAL_GPIO_Init(PHOTO_EXTI2_GPIO_Port, &GPIO_InitStruct);
-
-  /*Configure GPIO pin : PHOTO_EXTI_Pin */
-  GPIO_InitStruct.Pin = PHOTO_EXTI_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
-  GPIO_InitStruct.Pull = GPIO_PULLUP;
-  HAL_GPIO_Init(PHOTO_EXTI_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
 
   /*Configure GPIO pin : LCD_CS_Pin */
   GPIO_InitStruct.Pin = LCD_CS_Pin;
@@ -815,6 +812,13 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
   HAL_GPIO_Init(LCD_DC_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : VALVE_Pin */
+  GPIO_InitStruct.Pin = VALVE_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(VALVE_GPIO_Port, &GPIO_InitStruct);
 
   /* EXTI interrupt init*/
   HAL_NVIC_SetPriority(PHOTO_EXTI3_EXTI_IRQn, 0, 0);

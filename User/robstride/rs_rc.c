@@ -346,7 +346,7 @@ const char *rs_rc_phase(void)
     }
     if (fault && run == 0U) snprintf(s_phase, sizeof(s_phase), "FAULT");
     else if (run == 0U)     snprintf(s_phase, sizeof(s_phase), "WAIT");
-    else if (!s_enabled)    snprintf(s_phase, sizeof(s_phase), "SW 2/2?");
+    else if (!s_enabled)    snprintf(s_phase, sizeof(s_phase), "SW 2/1?");
     else                    snprintf(s_phase, sizeof(s_phase), "%s %+.1f", s_dir > 0 ? "FWD" : s_dir < 0 ? "REV" : "STOP", s_cmd);
     return s_phase;
 }

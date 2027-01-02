@@ -23,7 +23,7 @@ static const DM_MotorParam_t dm_param_j4310 = {
 static const DM_MotorParam_t dm_param_j4340 = {
     .p_max = 12.5f, .v_max = 10.0f, .t_max = 28.0f,
     .kp_max = 500.0f, .kd_max = 5.0f, /* MIT 帧 kp/kd 编码范围, 达妙固件固定 0~500 / 0~5, 不能改 */         
-    .pos_kp = 30.0f, .pos_kd = 4.0f,
+    .pos_kp = 200.0f, .pos_kd = 5.0f,                 /* 力不够: kp 30→60→100→200 (kp=100 时差 1.9° 停住, 说明重力矩约 3.4 N·m), kd 4→5(上限 5) */
     .pos_spd = 2.0f,                                   /* 约 115 度/s */
     .spd_kd = 2.0f, .spd_ki = 4.0f, .spd_i_max = 5.0f,
     .spd_acc = 20.0f, .spd_limit = 8.0f,
